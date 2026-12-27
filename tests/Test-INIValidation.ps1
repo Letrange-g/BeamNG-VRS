@@ -48,6 +48,8 @@ try {
         @{ Text = "[VR]`nMode=quad-black"; Valid = $true },
         @{ Text = "[QuadViews]`nFocusWidth=0.3`nFocusHeight=0.3`nShape=circle`nFeather=0.4`nFollowGaze=true`nGazeDeadZone=1`nWideWidth=1024`nWideHeight=700`nWideFov=auto`nWideDetail=low"; Valid = $true },
         @{ Text = "[QuadViews]`nWideResolution=0.5"; Valid = $true },
+        @{ Text = "[QuadViews]`nHalfRate=auto"; Valid = $true },
+        @{ Text = "[QuadViews]`nHalfRate=sometimes"; Valid = $false },
         @{ Text = "[TripleView]`nFollowGaze=false`nShape=rectangle`nSharpWidth=0.5`nSharpHeight=0.45`nFeather=0.2`nGazeDeadZone=2`nMiddleWidth=1280`nMiddleHeight=960`nMiddleFov=100"; Valid = $true },
         @{ Text = "[TripleView]`nMiddleFov=Auto"; Valid = $true },
         @{ Text = "[renderer]`nvrdrawdistance = Off"; Valid = $true },

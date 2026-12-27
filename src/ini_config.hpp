@@ -108,6 +108,7 @@ inline Values defaults() {
  out["BEAMNG_VRS_TRIPLE_WIDE_DETAIL"] = "medium"; // launcher-only (Lua mod)
  out["BEAMNG_VRS_TRIPLE_SHARP_WIDTH"] = "0.35";
  out["BEAMNG_VRS_TRIPLE_SHARP_HEIGHT"] = "0.35";
+ out["BEAMNG_VRS_TRIPLE_HALF_RATE"] = "off";
  out["BEAMNG_VRS_TRIPLE_FEATHER"] = "0.30";
  out["BEAMNG_VRS_TRIPLE_DEADZONE"] = "1.5";
  out["BEAMNG_VRS_TRIPLE_MIDDLE_WIDTH"] = "0"; // 0 = WideResolution share of the headset
@@ -185,6 +186,8 @@ inline void setting(Values& out, const std::string& section, const std::string& 
   else throw std::runtime_error("invalid VR mode (use vrs, quad or quad-black)");
  }
  else if(id == "quadviews.followgaze") out["BEAMNG_VRS_TRIPLE_GAZE"] = boolean(value);
+ // M8.59: draw each wide view every other frame (the eyes take turns).
+ else if(id == "quadviews.halfrate") out["BEAMNG_VRS_TRIPLE_HALF_RATE"] = choice(value, {"off", "on", "auto"});
  else if(id == "quadviews.shape") out["BEAMNG_VRS_TRIPLE_SHAPE"] = choice(value, {"circle", "rectangle"});
  // Wide view size as a share of the headset's per-eye resolution (WideWidth and
  // WideHeight, both set, give a fixed size instead).

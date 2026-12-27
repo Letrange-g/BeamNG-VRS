@@ -12,6 +12,7 @@
 #include "lens_mask.hpp"
 #include "frame_pacing.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -109,6 +110,7 @@ ID3D12CommandQueue* gameQueue=nullptr;ID3D12QueryHeap* stampHeap=nullptr;ID3D12R
 const uint64_t* stampMapped=nullptr;ID3D12Fence* stampFence=nullptr;uint64_t stampValue=0;double ticksPerMs=0;
 std::mutex stampMutex;
 uint64_t busyTicks=0,ourTicks=0,submissions=0,stampSkipped=0;
+uint64_t busyTotal=0,busyTotalSeen=0;std::atomic<double> gpuSmoothMs{0}; // M8.59, for HalfRate=auto.
 unsigned gpuFrames=0,gpuReports=0;
 // M8.52: frame pacing over the same window as the GPU report (see frame_pacing.hpp).
 double pacingIntervalMs=0,pacingIntervalSqMs=0,pacingWaitMs=0,pacingPeriodMs=0;
@@ -134,6 +136,10 @@ MiddleTarget middleChosen[2]{};
 uint32_t middleStreak[2]{};
 uint32_t middleSwitchLogs=0,middleStaleLogs=0;
 bool middleStale[2]{};
+// M8.59: pose serial at recording time per command list, committed when the list is submitted.
+std::atomic<uint64_t> poseSerial{0};
+std::unordered_map<ID3D12CommandList*,std::array<uint64_t,2>> middleRecorded; // Guarded by middleMutex.
+uint64_t middleSerial[2]{};
 // M8.55 quad views: two wide views, one per eye, told apart by height: the right
 // eye's is two rows taller (see the launcher's Lua mod). -1: not a wide view.
 int wideIndex(uint32_t width,uint32_t height){
@@ -251,7 +257,10 @@ void bind(ID3D12GraphicsCommandList* list,SIZE_T first,UINT count,bool renderPas
   auto& seen=middleSeen[t.resource];seen.format=t.format;++seen.binds;
   const uint64_t now=frameCounter.load(std::memory_order_relaxed);
   if(eightBit(t.format)){auto& l=middleLast[wide];l.resource=t.resource;l.format=t.format;l.bindFrame=now;}
-  if(t.resource==middleChosen[wide].resource)middleChosen[wide].bindFrame=now;
+  if(t.resource==middleChosen[wide].resource){
+   middleChosen[wide].bindFrame=now;
+   middleRecorded[reinterpret_cast<ID3D12CommandList*>(list)][size_t(wide)]=poseSerial.load(std::memory_order_relaxed);
+  }
  }
  if(!diagnostics && !foveating)return;
  std::lock_guard<std::mutex> g(statsMutex);
@@ -381,11 +390,25 @@ void collectStamps(){
   if(!st.pending || st.value>done)continue;
   st.pending=false;
   const uint64_t a=stampMapped[2*i],b=stampMapped[2*i+1];
-  if(b>a && b-a<uint64_t(ticksPerMs*1000.0))(st.ours?ourTicks:busyTicks)+=b-a;
+  if(b>a && b-a<uint64_t(ticksPerMs*1000.0)){(st.ours?ourTicks:busyTicks)+=b-a;if(!st.ours)busyTotal+=b-a;}
+ }
+}
+
+// M8.59: the wide pictures recorded in these lists are now on the queue.
+void commitWideSerials(UINT count,ID3D12CommandList* const* lists){
+ if(ownSubmit || !middleWidth.load(std::memory_order_relaxed))return;
+ std::lock_guard<std::mutex> g(middleMutex);
+ if(middleRecorded.empty())return;
+ for(UINT i=0;i<count;++i){
+  const auto it=middleRecorded.find(lists[i]);
+  if(it==middleRecorded.end())continue;
+  for(size_t v=0;v<2;++v)if(it->second[v])middleSerial[v]=it->second[v];
+  middleRecorded.erase(it);
  }
 }
 
 void STDMETHODCALLTYPE hookExecute(ID3D12CommandQueue* queue,UINT count,ID3D12CommandList* const* lists){
+ if(lists)commitWideSerials(count,lists);
  if(queue!=gameQueue || !count || count>62){nextExecute(queue,count,lists);return;}
  std::lock_guard<std::mutex> g(stampMutex);
  if(!stampFence){nextExecute(queue,count,lists);return;}
@@ -878,8 +901,11 @@ bool middleTarget(int view,MiddleTarget& out){
  const auto it=middleStates.find(last.resource);
  // Never transitioned: a render target is created and drawn in RENDER_TARGET state.
  out.state=it!=middleStates.end()?it->second:uint32_t(D3D12_RESOURCE_STATE_RENDER_TARGET);
+ out.serial=middleSerial[view];
  return true;
 }
+void setPoseSerial(uint64_t serial){poseSerial.store(serial,std::memory_order_relaxed);}
+double gameGpuMs(){return gpuSmoothMs.load(std::memory_order_relaxed);}
 uint64_t frameCount(){return frameCounter.load(std::memory_order_relaxed);}
 void executeOwn(void* queue,void* list){
  auto* q=static_cast<ID3D12CommandQueue*>(queue);
@@ -958,6 +984,10 @@ void frame(){
     pacingIntervalMs+=ms;pacingIntervalSqMs+=ms*ms;++pacingFrames;}
    lastFrameEnd=now;
    if(stampFence)collectStamps();
+   if(stampFence && ticksPerMs>0){
+    const double ms=double(busyTotal-busyTotalSeen)/ticksPerMs,was=gpuSmoothMs.load(std::memory_order_relaxed);
+    busyTotalSeen=busyTotal;gpuSmoothMs.store(was>0?was+(ms-was)*0.05:ms,std::memory_order_relaxed);
+   }
    if(stampFence && ++gpuFrames>=(gpuReports?900u:300u)){
     ++gpuReports;gn=gpuFrames;busy=busyTicks;ours=ourTicks;subs=submissions;skipped=stampSkipped;
     gpuFrames=0;busyTicks=ourTicks=submissions=0;

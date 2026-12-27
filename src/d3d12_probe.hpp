@@ -71,7 +71,13 @@ void frame();
 // (ID3D12Resource*), its render-target format and its last recorded resource state.
 // False until the game has drawn into a target of that view's size (middleWidth x
 // middleHeight for the left, two rows taller for the right).
-struct MiddleTarget { uint64_t resource = 0; uint32_t format = 0, state = 0; uint64_t bindFrame = 0; };
+// M8.59 serial: the pose serial (setPoseSerial) of the newest drawing of it that was submitted
+// to the queue; 0 = not known. It says which eye poses the picture in it belongs to.
+struct MiddleTarget { uint64_t resource = 0; uint32_t format = 0, state = 0; uint64_t bindFrame = 0, serial = 0; };
+// M8.59: number of the xrLocateViews call whose poses the game renders with from now on.
+void setPoseSerial(uint64_t serial);
+// M8.59: smoothed GPU time of the game's own work per frame (ms); 0 = not measured.
+double gameGpuMs();
 bool middleTarget(int view, MiddleTarget& out);
 // The number of frame() calls so far, to tell a current middle target from a stale one.
 uint64_t frameCount();

@@ -1,3 +1,4 @@
 LIBRARY BeamNG_EyeProbe
 EXPORTS
     xrNegotiateLoaderApiLayerInterface
+    beamng_vrs_sync

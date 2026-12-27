@@ -448,11 +448,66 @@ local function columnAngle(a, b)
   end
   return worst
 end
+-- M8.59: a direct line to the OpenXR layer. It learns the exact head pose the camera script
+-- was given (so the eyes can be drawn from the same one) and says which wide views to draw
+-- this frame. The DLL is already in the process: it is looked up, never loaded from here.
+-- Without it everything works as before (all wide views, poses matched by display time).
+local syncCall, syncIn, syncOut, syncOriginal, syncWrapper
+local syncTried = false
+local function syncConnect()
+  if syncTried then return end
+  syncTried = true
+  local ok, err = pcall(function()
+    local ffi = require('ffi')
+    pcall(ffi.cdef, 'void* GetModuleHandleA(const char*); void* GetProcAddress(void*, const char*);')
+    local module = ffi.C.GetModuleHandleA('BeamNG_EyeProbe.dll')
+    if module == nil then error('layer not loaded') end
+    local address = ffi.C.GetProcAddress(module, 'beamng_vrs_sync')
+    if address == nil then error('older layer') end
+    syncIn, syncOut = ffi.new('double[8]'), ffi.new('double[4]')
+    syncCall = ffi.cast('int (*)(const double*, int, double*, int)', address)
+    local original = OpenXR.getCameraPosRotPredictedXYZXYZW
+    if type(original) ~= 'function' then error('no predicted pose function') end
+    local function wrapper()
+      local px, py, pz, qx, qy, qz, qw = original()
+      if type(qw) == 'number' then
+        syncIn[0], syncIn[1], syncIn[2], syncIn[3], syncIn[4] = 1, qx, qy, qz, qw
+        syncCall(syncIn, 5, nil, 0)
+      end
+      return px, py, pz, qx, qy, qz, qw
+    end
+    OpenXR.getCameraPosRotPredictedXYZXYZW = wrapper
+    if OpenXR.getCameraPosRotPredictedXYZXYZW ~= wrapper then error('pose function cannot be wrapped') end
+    syncOriginal, syncWrapper = original, wrapper
+  end)
+  wideSay(ok and 'pose sync connected' or ('pose sync not available: ' .. tostring(err)))
+end
+local function syncDisconnect()
+  if syncOriginal and OpenXR and OpenXR.getCameraPosRotPredictedXYZXYZW == syncWrapper then
+    OpenXR.getCameraPosRotPredictedXYZXYZW = syncOriginal
+  end
+  syncCall, syncOriginal, syncWrapper, syncTried = nil, nil, nil, false
+end
+-- Draws the wide views the layer asks for this frame (both unless HalfRate is active).
+local syncShown = {}
+local function syncViews(gap)
+  local mask = 3
+  if syncCall then
+    syncIn[0], syncIn[1] = 2, gap or -1
+    if syncCall(syncIn, 2, syncOut, 4) == 1 then mask = tonumber(syncOut[0]) end
+  end
+  for i = 1, wideCount do
+    local show = mask == 3 or mask == i
+    local view = wide[i]
+    if view and syncShown[i] ~= show and pcall(function() view.active = show end) then syncShown[i] = show end
+  end
+end
 local function wideFollow(manager, dt)
+  local gapNow
   local m0 = manager:getView('oxrView0').cameraMatrix
   if lastWide and dt then
     local ok, a = pcall(columnAngle, m0, lastWide)
-    if ok and a == a then mismatchSum = mismatchSum + a mismatchMax = math.max(mismatchMax, a) mismatchCount = mismatchCount + 1 end
+    if ok and a == a then gapNow = a mismatchSum = mismatchSum + a mismatchMax = math.max(mismatchMax, a) mismatchCount = mismatchCount + 1 end
   end
   local m1 = manager:getView('oxrView1').cameraMatrix
   local source = {m0, m1}
@@ -500,6 +555,7 @@ local function wideFollow(manager, dt)
       if not ok then wide[i] = nil else wideExposure(view, manager:getView('oxrView' .. (i - 1))) end
     end
   end
+  syncViews(gapNow)
 end
 -- WideDetail: the wide views draw the game's own settings scaled down (medium, low) or as
 -- they are (full), the way the game's split screen does it (render/splitScreen.lua). Each
@@ -561,6 +617,8 @@ local function wideSyncFar(manager)
   wideSay('far ' .. math.floor(wideFar + 0.5) .. ' m, as the eyes (VR draw distance)')
 end
 local function wideCreate(manager)
+  syncConnect()
+  syncShown = {}
   local info = wideAuto()
   local fov = wideFov or info.fov
   wideW, wideH = wideW or info.width, wideH or info.height
@@ -636,7 +694,7 @@ local function widePreRender(dtReal)
   end
 end
 local function wideMission() wide = {} wideWait = 0 heads = {} lagCounts = {0, 0, 0} end
-local function wideUnload() wideDestroy(RenderViewManagerInstance) end
+local function wideUnload() syncDisconnect() wideDestroy(RenderViewManagerInstance) end
 
 "@
         foreach ($pair in @(@('onUpdate', 'wideUpdate'), @('onPreRender', 'widePreRender'),
@@ -944,6 +1002,8 @@ function Test-BeamNGIni {
                 $script:Middle.Fov = if ($value -ieq 'auto') { $null } else { Assert-IniNumber -Value $value -Low 30 -High 150 -Integer $false }
             } elseif ($id -eq 'quadviews.followgaze') {
                 if (@('0', '1', 'false', 'true') -cnotcontains $value.ToLowerInvariant()) { throw 'expected 0, 1, false or true' }
+            } elseif ($id -eq 'quadviews.halfrate') {
+                if (@('off', 'on', 'auto') -cnotcontains $value.ToLowerInvariant()) { throw 'unsupported setting value' }
             } elseif ($id -eq 'quadviews.shape') {
                 if (@('circle', 'rectangle') -cnotcontains $value.ToLowerInvariant()) { throw 'unsupported setting value' }
             } elseif ($id -eq 'quadviews.widedetail') {
