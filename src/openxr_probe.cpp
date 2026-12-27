@@ -1,7 +1,10 @@
+#include <winsock2.h>
 #include "windows_config.hpp"
+#pragma comment(lib, "ws2_32.lib")
 #include "openxr_turbo.hpp"
 #include "d3d12_probe.hpp"
 #include "lens_mask.hpp"
+#include "pose_sync.hpp"
 #include "triple_view.hpp"
 #include "triple_view_d3d12.hpp"
 #include <memory>
@@ -23,6 +26,8 @@
 #include <cstring>
 #include <cstdio>
 #include <atomic>
+#include <random>
+#include <share.h>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -349,7 +354,7 @@ int m817MessageLevel(const char* msg){
     strstr(msg,"M8.31 TURBO") || strstr(msg,"Next xrCreateApiLayerInstance") || strstr(msg,"Opt-in:") ||
     // D3D12 setup and first-use lines are flushed at once, so a crash right after still leaves them.
     strstr(msg,"M8.40 graphics") || strstr(msg,"hooks=") || strstr(msg,"foveation active") ||
-    strstr(msg,"M8.42 shading-rate image") || strstr(msg,"foveation frames") || strstr(msg,"M8.43") || strstr(msg,"M8.44") || strstr(msg,"M8.47") || strstr(msg,"M8.50") || strstr(msg,"M8.51") || strstr(msg,"M8.54") || strstr(msg,"M8.55") || strstr(msg,"M8.56") || strstr(msg,"M8.57") || strstr(msg,"M8.58"))return 1;
+    strstr(msg,"M8.42 shading-rate image") || strstr(msg,"foveation frames") || strstr(msg,"M8.43") || strstr(msg,"M8.44") || strstr(msg,"M8.47") || strstr(msg,"M8.59") || strstr(msg,"M8.50") || strstr(msg,"M8.51") || strstr(msg,"M8.54") || strstr(msg,"M8.55") || strstr(msg,"M8.56") || strstr(msg,"M8.57") || strstr(msg,"M8.58"))return 1;
  return 2;
 }
 void logLine(const char* msg) {
@@ -371,7 +376,7 @@ void logLine(const char* msg) {
   char dir[MAX_PATH]{};
   const DWORD n=beamng_config::read("TEMP",dir,MAX_PATH);
   if(n && n<MAX_PATH && strcat_s(dir,"\\BeamNG_VRS_eye_probe.log")==0){
-   if(fopen_s(&stream.file,dir,"a")==0 && stream.file)
+   if((stream.file=_fsopen(dir,"a",_SH_DENYNO))!=nullptr)
     setvbuf(stream.file,stream.buffer,_IOFBF,sizeof(stream.buffer));
   }
  }
@@ -429,6 +434,8 @@ beamng_triple::Settings tripleConfig(){
  t.roundShape=!beamng_config::read("BEAMNG_VRS_TRIPLE_SHAPE",v,sizeof(v)) || _stricmp(v,"rectangle")!=0;
  t.sharpWidth=tripleNumber("BEAMNG_VRS_TRIPLE_SHARP_WIDTH",t.sharpWidth,0.1,1);
  t.sharpHeight=tripleNumber("BEAMNG_VRS_TRIPLE_SHARP_HEIGHT",t.sharpHeight,0.1,1);
+ t.fixedWidth=tripleNumber("BEAMNG_VRS_TRIPLE_FIXED_WIDTH",0,0.1,1);   // "auto" is no number: 0
+ t.fixedHeight=tripleNumber("BEAMNG_VRS_TRIPLE_FIXED_HEIGHT",0,0.1,1);
  t.feather=tripleNumber("BEAMNG_VRS_TRIPLE_FEATHER",t.feather,0,0.5);
  t.deadZone=std::tan(tripleNumber("BEAMNG_VRS_TRIPLE_DEADZONE",1.5,0,10)*3.14159265358979323846/180.0);
  // 0 (the default) = WideResolution: sized from the headset at session creation.
@@ -439,6 +446,21 @@ beamng_triple::Settings tripleConfig(){
  return t;
 }
 const beamng_triple::Settings& tripleConfigured(){static const auto t=tripleConfig();return t;}
+double testNumber(const char* name,double high){char t[32]{};const DWORD n=GetEnvironmentVariableA(name,t,sizeof(t));
+ const double a=n&&n<sizeof(t)?strtod(t,nullptr):0;return std::isfinite(a)?std::clamp(a,0.0,high):0.0;}
+// Imitate other headsets. VRSTEST_NOGAZE: 1 = no eye tracking, 2 = reported but silent.
+// VRSTEST_CANT: degrees each eye is turned outward.
+int testNoGaze(){static const int v=int(testNumber("VRSTEST_NOGAZE",2));return v;}
+double testCant(){static const double v=testNumber("VRSTEST_CANT",20);return v;}
+// M8.61: does this headset track the eyes? Asked before the game sizes its images.
+bool headsetTracksEyes(const Dispatch& d,XrInstance instance,XrSystemId system){
+ if(!d.gazeExtension||!d.getSystemProperties||testNoGaze()==1)return false;
+ XrSystemEyeGazeInteractionPropertiesEXT gaze{XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT};
+ XrSystemProperties p{XR_TYPE_SYSTEM_PROPERTIES};p.next=&gaze;
+ return XR_SUCCEEDED(d.getSystemProperties(instance,system,&p))&&gaze.supportsEyeGazeInteraction;
+}
+beamng_triple::SilentTracker silentTracker; // stateMutex
+double followWidth=0,followHeight=0;       // stateMutex: the window that follows the gaze
 beamng_triple::Tangents tangents(const XrFovf& f){return beamng_triple::fromAngles(f.angleLeft,f.angleRight,f.angleUp,f.angleDown);}
 XrFovf angles(const beamng_triple::Tangents& t){
  return {float(std::atan(t.left)),float(std::atan(t.right)),float(std::atan(t.up)),float(std::atan(t.down))};
@@ -469,6 +491,67 @@ bool tripleEnsureOutputs(const Dispatch& d,XrSession session,int64_t format,uint
  }
  return true;
 }
+// M8.59 (pose_sync.hpp): the head poses located for the game, the one its camera script
+// used, and the eye poses handed out per xrLocateViews call.
+std::mutex syncMutex;
+beamng_sync::Tracker tracker;
+struct ServedPoses { uint64_t serial=0; XrQuaternionf orientation[2]{}; };
+std::array<ServedPoses,64> servedPoses{};
+uint64_t servedSerial=0,marksAtLocate=0;
+beamng_sync::HalfRateControl halfRate;
+struct SyncStats { uint64_t frames=0,none=0,one=0,more=0,halfFrames=0; double gapSum=0,gapMax=0,oldSum=0,oldMax=0; uint64_t gaps=0,age[4]{}; } syncStats;
+std::atomic<double> displayPeriodMs{0};
+// Tests without a wearer: a slow yaw added to every head pose, and pictures of the views.
+double testSwayDegrees(){static const double v=[]{char t[32]{};const DWORD n=GetEnvironmentVariableA("VRSTEST_SWAY",t,sizeof(t));
+  const double a=n&&n<sizeof(t)?strtod(t,nullptr):0;return std::isfinite(a)?std::clamp(a,0.0,45.0):0.0;}();return v;}
+// VRSTEST_LEAN: metres the head also moves sideways, once every 1.5 s.
+double testLeanMetres(){static const double v=[]{char t[32]{};const DWORD n=GetEnvironmentVariableA("VRSTEST_LEAN",t,sizeof(t));
+  const double a=n&&n<sizeof(t)?strtod(t,nullptr):0;return std::isfinite(a)?std::clamp(a,0.0,0.5):0.0;}();return v;}
+void testSway(XrPosef& p,XrTime time){
+ const double amplitude=testSwayDegrees();if(amplitude<=0)return;
+ const double half=amplitude*std::sin(double(time%int64_t(4000000000))*1e-9*3.14159265358979323846/2)*3.14159265358979323846/360;
+ const float s=float(std::sin(half)),c=float(std::cos(half));
+ const auto q=p.orientation;
+ p.orientation={c*q.x+s*q.z,c*q.y+s*q.w,c*q.z-s*q.x,c*q.w-s*q.y};
+ const float cs=c*c-s*s,sn=2*s*c;
+ p.position={cs*p.position.x+sn*p.position.z,p.position.y,-sn*p.position.x+cs*p.position.z};
+ p.position.x+=float(testLeanMetres()*std::sin(double(time%int64_t(1500000000))/1.5e9*2*3.14159265358979323846));
+}
+std::array<char,240> drawPattern{}; // Frame thread.
+void testDump(){
+ static const std::wstring folder=[]{std::wstring p(1024,L'\0');const DWORD n=GetEnvironmentVariableW(L"VRSTEST_DUMP",p.data(),DWORD(p.size()));
+  p.resize(n<p.size()?n:0);return p;}();
+ if(folder.empty())return;
+ // A picture set whenever the file "go" appears in the folder; it is removed when taken.
+ static unsigned poll=0;if(++poll%15)return;
+ // gpu.txt: the game's GPU time now. Files "half" / "full" switch the wide views' rate.
+ FILE* out=nullptr;if(!_wfopen_s(&out,(folder+L"\\gpu.txt").c_str(),L"w")&&out){fprintf(out,"%.2f\n",beamng_d3d12::gameGpuMs());fclose(out);}
+ // pattern.txt: per frame, which wide views got a new picture (L, R, B both, - none).
+ if(poll%240==0&&!_wfopen_s(&out,(folder+L"\\pattern.txt").c_str(),L"w")&&out){fwrite(drawPattern.data(),1,drawPattern.size(),out);fclose(out);}
+ for(const bool half:{true,false})if(DeleteFileW((folder+(half?L"\\half":L"\\full")).c_str())){
+  std::lock_guard<std::mutex> g(syncMutex);halfRate.mode=half?beamng_sync::HalfRate::on:beamng_sync::HalfRate::off;halfRate.active=half;}
+ const std::wstring go=folder+L"\\go";
+ if(GetFileAttributesW(go.c_str())==INVALID_FILE_ATTRIBUTES)return;
+ DeleteFileW(go.c_str());beamng_triple_d3d12::dumpNext(folder.c_str());
+}
+// Frame thread. Ctrl+Shift+V switches HalfRate on or off in the headset; a line every 900 frames.
+void syncFrame(){
+ static bool keyDown=false;
+ const bool down=(GetAsyncKeyState(VK_CONTROL)&0x8000)&&(GetAsyncKeyState(VK_SHIFT)&0x8000)&&(GetAsyncKeyState('V')&0x8000);
+ std::lock_guard<std::mutex> g(syncMutex);
+ if(down&&!keyDown){
+  halfRate.mode=halfRate.active?beamng_sync::HalfRate::off:beamng_sync::HalfRate::on;halfRate.active=!halfRate.active;
+  logLine(halfRate.active?"M8.59 wide views at half rate (Ctrl+Shift+V)":"M8.59 wide views at full rate (Ctrl+Shift+V)");
+ }
+ keyDown=down;
+ auto& s=syncStats;
+ if(s.frames<900)return;
+ char m[640]{};sprintf_s(m,sizeof(m),"M8.59 pose sync: %s, script poses per frame none/one/more %llu/%llu/%llu, sample %d back, fit deg %.3f/%.3f/%.3f/%.3f over %u moving frames, wide vs eye deg mean %.3f max %.3f, half rate %llu of %llu, game GPU %.2f ms, display-time rule off by deg mean %.3f max %.3f, wide view age 0/1/2/other %llu/%llu/%llu/%llu",
+   tracker.marks()?"on":"off (no script call; display-time rule used)",(unsigned long long)s.none,(unsigned long long)s.one,(unsigned long long)s.more,
+   tracker.choice(),tracker.error(0),tracker.error(1),tracker.error(2),tracker.error(3),tracker.moving(),
+   s.gaps?s.gapSum/double(s.gaps):0.0,s.gapMax,(unsigned long long)s.halfFrames,(unsigned long long)s.frames,beamng_d3d12::gameGpuMs(),s.oldSum/double(s.frames),s.oldMax,(unsigned long long)s.age[0],(unsigned long long)s.age[1],(unsigned long long)s.age[2],(unsigned long long)s.age[3]);
+ logLine(m);s=SyncStats{};
+}
 // Frame thread. Composes and returns true when `out` replaces the game's projection layer.
 bool tripleCompose(const Dispatch& d,XrSession session,const XrCompositionLayerProjection& projection,
                    XrCompositionLayerProjection& out,XrCompositionLayerProjectionView views[2]){
@@ -477,6 +560,10 @@ bool tripleCompose(const Dispatch& d,XrSession session,const XrCompositionLayerP
  {std::lock_guard<std::mutex> g(stateMutex);full=tripleFull;fullValid=tripleFullValid;set=tripleSettings;
   auto sc=m843Swapchains.find(projection.views[0].subImage.swapchain);if(sc!=m843Swapchains.end())format=sc->second.format;}
  if(!fullValid || !format)return false;
+ uint64_t wideSerial[2]{};
+ if(set.middle)beamng_triple_d3d12::keepWide(wideSerial);
+ {static uint64_t was[2]{},n=0;const bool l=wideSerial[0]!=was[0],r=wideSerial[1]!=was[1];was[0]=wideSerial[0];was[1]=wideSerial[1];
+  drawPattern[size_t(n++%drawPattern.size())]=l&&r?'B':l?'L':r?'R':'-';}
  const auto& rect=projection.views[0].subImage.imageRect;
  const double shareW=std::max(.05,set.sharpWidth),shareH=std::max(.05,set.sharpHeight);
  if(!tripleEnsureOutputs(d,session,format,uint32_t(rect.extent.width/shareW),uint32_t(rect.extent.height/shareH)))return false;
@@ -497,7 +584,16 @@ bool tripleCompose(const Dispatch& d,XrSession session,const XrCompositionLayerP
    // the eye's camera); the right one is two rows taller, which tells them apart.
    auto wideSet=set;if(eye==1)wideSet.middleHeight+=2;
    double halfX=1,halfY=1;beamng_triple::middleHalf(wideSet,halfX,halfY);
-   const auto& middlePose=v.pose.orientation;
+   // M8.59: the picture in the wide view belongs to the eye pose it was drawn with, which is
+   // an older one when it is drawn every other frame or a layer above adds frames.
+   auto middlePose=v.pose.orientation;
+   {std::lock_guard<std::mutex> g(syncMutex);const auto& w=servedPoses[wideSerial[eye]%servedPoses.size()];
+    if(wideSerial[eye]&&w.serial==wideSerial[eye])middlePose=w.orientation[eye];
+    // Which locate call this image's pose came from, to report how much older the wide view is.
+    uint64_t age=3;
+    for(uint64_t back=0;back<8&&back<servedSerial;++back){const auto& p=servedPoses[(servedSerial-back)%servedPoses.size()].orientation[eye];const auto& q=v.pose.orientation;
+     if(p.x==q.x&&p.y==q.y&&p.z==q.z&&p.w==q.w){if(servedSerial-back>=wideSerial[eye])age=std::min<uint64_t>(servedSerial-back-wideSerial[eye],3);break;}}
+    ++syncStats.age[age];}
    const auto o=tangents(full[eye]),w=tangents(v.fov);
    c.out[0]=float(o.left);c.out[1]=float(o.right);c.out[2]=float(o.up);c.out[3]=float(o.down);
    c.win[0]=float(w.left);c.win[1]=float(w.right);c.win[2]=float(w.up);c.win[3]=float(w.down);
@@ -510,6 +606,7 @@ bool tripleCompose(const Dispatch& d,XrSession session,const XrCompositionLayerP
    in[eye].rectX=v.subImage.imageRect.offset.x;in[eye].rectY=v.subImage.imageRect.offset.y;
    in[eye].rectWidth=v.subImage.imageRect.extent.width;in[eye].rectHeight=v.subImage.imageRect.extent.height;
   }
+  testDump();
   const uint64_t outputs[2]{tripleOut[0].images[index[0]],tripleOut[1].images[index[1]]};
   ok=beamng_triple_d3d12::compose(in,outputs,set.middle);
  }
@@ -527,6 +624,51 @@ bool tripleCompose(const Dispatch& d,XrSession session,const XrCompositionLayerP
  out.views=views;
  return true;
 }
+}
+// M8.59: the launcher's in-game script talks to this layer over a loopback UDP socket (BeamNG
+// gives its scripts sockets, not native calls). Bound to 127.0.0.1 only, on a free port that
+// is written to the wide-view file together with a random key every message must start with.
+//  "<key> P qx qy qz qw"  the head orientation the camera script just received
+//  "<key> F gap"          once per script frame; gap = degrees between the last wide view and
+//                         its eye (< 0: unknown). Answered with "1" (half rate) or "0".
+// drainScript runs before every head pose is recorded and in xrLocateViews, so a message is
+// matched against exactly the poses that were located before it was sent.
+struct ScriptLink { SOCKET socket=INVALID_SOCKET; uint32_t port=0,key=0; bool tried=false; } scriptLink; // Guarded by syncMutex.
+void openScriptLink(){ // Caller holds syncMutex.
+ auto& l=scriptLink;if(l.tried)return;
+ l.tried=true;
+ WSADATA data{};if(WSAStartup(MAKEWORD(2,2),&data)){logLine("M8.59 WARNING: no sockets; display-time pose rule used");return;}
+ l.socket=::socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
+ sockaddr_in a{};a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);a.sin_port=0;
+ int size=sizeof(a);u_long nonblocking=1;
+ if(l.socket==INVALID_SOCKET||bind(l.socket,reinterpret_cast<sockaddr*>(&a),sizeof(a))||getsockname(l.socket,reinterpret_cast<sockaddr*>(&a),&size)||
+    ioctlsocket(l.socket,FIONBIO,&nonblocking)){
+  if(l.socket!=INVALID_SOCKET)closesocket(l.socket);
+  l.socket=INVALID_SOCKET;logLine("M8.59 WARNING: loopback socket failed; display-time pose rule used");return;
+ }
+ l.port=ntohs(a.sin_port);
+ std::random_device random;l.key=random()%900000000u+100000000u;
+}
+void drainScript(){ // Caller holds syncMutex.
+ const auto& l=scriptLink;if(l.socket==INVALID_SOCKET)return;
+ for(int i=0;i<32;++i){
+  char text[256];sockaddr_in from{};int size=sizeof(from);
+  const int n=recvfrom(l.socket,text,sizeof(text)-1,0,reinterpret_cast<sockaddr*>(&from),&size);
+  if(n==SOCKET_ERROR){if(WSAGetLastError()==WSAECONNRESET)continue;break;}
+  text[n]=0;
+  unsigned key=0;char kind=0;double v[4]{};
+  const int got=sscanf_s(text,"%u %c %lf %lf %lf %lf",&key,&kind,1,&v[0],&v[1],&v[2],&v[3]);
+  if(got<3||key!=l.key)continue;
+  bool finite=true;for(double x:v)finite=finite&&std::isfinite(x);
+  if(!finite)continue;
+  if(kind=='P'&&got==6)tracker.mark({v[0],v[1],v[2],v[3]});
+  else if(kind=='F'){
+   if(v[0]>=0){syncStats.gapSum+=v[0];syncStats.gapMax=std::max(syncStats.gapMax,v[0]);++syncStats.gaps;}
+   const bool half=halfRate.update(beamng_d3d12::gameGpuMs(),displayPeriodMs.load(),GetTickCount64());
+   if(half)++syncStats.halfFrames;
+   sendto(l.socket,half?"1":"0",1,0,reinterpret_cast<const sockaddr*>(&from),size);
+  }
+ }
 }
 // M8.57 quad views: one head pose for the focus and wide views. BeamNG's Lua camera (and
 // so the wide views) takes the head pose the game locates early in the frame (the first
@@ -586,6 +728,9 @@ extern "C" XRAPI_ATTR XrResult XRAPI_CALL probeLocateSpace(XrSpace space,XrSpace
  {std::lock_guard<std::mutex> g(stateMutex);if(!instances.empty())d=instances.begin()->second;}
  if(!d.locateSpace)return XR_ERROR_FUNCTION_UNSUPPORTED;
  const XrResult r=d.locateSpace(space,baseSpace,time,location);
+ if(XR_SUCCEEDED(r)&&location&&tripleActive&&testSwayDegrees()>0){
+  std::lock_guard<std::mutex> g(headMutex);if(viewSpaces.count(uint64_t(space)))testSway(location->pose,time);
+ }
  if(XR_SUCCEEDED(r)&&location&&tripleActive&&(location->locationFlags&XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)&&
     (location->locationFlags&XR_SPACE_LOCATION_POSITION_VALID_BIT)){
   std::lock_guard<std::mutex> g(headMutex);
@@ -594,6 +739,10 @@ extern "C" XRAPI_ATTR XrResult XRAPI_CALL probeLocateSpace(XrSpace space,XrSpace
    if(time!=firstHead.time||baseSpace!=firstHead.base)firstHead={space,baseSpace,time,location->pose,true};
    if(lastHead.valid&&time>lastHead.time)prevHead=lastHead;
    if(!lastHead.valid||time>=lastHead.time)lastHead={space,baseSpace,time,location->pose,true};
+   const auto& o=location->pose.orientation;const auto& p=location->pose.position;
+   std::lock_guard<std::mutex> g2(syncMutex);
+   drainScript();
+   tracker.sample({uint64_t(space),uint64_t(baseSpace),time,{o.x,o.y,o.z,o.w},{p.x,p.y,p.z},true});
   }
  }
  if(XR_SUCCEEDED(r)&&location&&poseTraceOn())poseTrace("locateSpace",time,&location->pose,(void*)space,(void*)baseSpace);
@@ -743,7 +892,7 @@ extern "C" XRAPI_ATTR XrResult XRAPI_CALL probeReleaseSwapchainImage(XrSwapchain
  if(!d.releaseSwapchainImage)return XR_ERROR_FUNCTION_UNSUPPORTED;
  if(texture&&eye>=0){
   // M8.54: the runtime owns the image after release, so the sharp window is copied now.
-  if(tripleActive)beamng_triple_d3d12::captureEye(texture,eye);
+  if(tripleActive)beamng_triple_d3d12::captureEye(texture,eye,uint64_t(swapchain));
   else beamng_d3d12::finishEyeImage(texture,eye,uint32_t(format));
  }
  return d.releaseSwapchainImage(swapchain,info);
@@ -752,6 +901,12 @@ extern "C" XRAPI_ATTR XrResult XRAPI_CALL probeEndFrame(XrSession session,const 
  Dispatch d{};
  {std::lock_guard<std::mutex> g(stateMutex);auto s=sessions.find(session);if(s!=sessions.end()){auto i=instances.find(s->second.instance);if(i!=instances.end())d=i->second;}}
  if(!d.endFrame)return XR_ERROR_FUNCTION_UNSUPPORTED;
+ if(info&&info->layers&&tripleActive)for(uint32_t li=0;li<info->layerCount;++li){
+  const auto* l=reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[li]);
+  if(!l||l->type!=XR_TYPE_COMPOSITION_LAYER_PROJECTION||l->viewCount!=2||!l->views)continue;
+  const uint64_t keys[2]{uint64_t(l->views[0].subImage.swapchain),uint64_t(l->views[1].subImage.swapchain)};
+  beamng_triple_d3d12::pinEyes(keys);break;
+ }
  if(info&&poseTraceOn())for(uint32_t li=0;li<info->layerCount;++li){
   const auto* l=reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[li]);
   if(l&&l->type==XR_TYPE_COMPOSITION_LAYER_PROJECTION&&l->viewCount>=1&&l->views)
@@ -805,6 +960,7 @@ extern "C" XRAPI_ATTR XrResult XRAPI_CALL probeEndFrame(XrSession session,const 
  bool ours=false;
  if(tripleActive && info && info->layers){{std::lock_guard<std::mutex> g(stateMutex);ours=session==tripleSession;}}
  if(ours){
+  syncFrame();
   for(uint32_t li=0;li<info->layerCount;++li){
    const auto* layer=info->layers[li];
    if(!layer || layer->type!=XR_TYPE_COMPOSITION_LAYER_PROJECTION)continue;
@@ -972,17 +1128,19 @@ extern "C" XRAPI_ATTR XrResult XRAPI_CALL probeCreateSession(XrInstance inst,con
     // M8.55 quad views ([VR] Mode=quad or quad-black) replace VRS, the crop and the lens effects.
     auto t=tripleConfigured();
     if(t.enabled){
+     const bool wanted=t.gaze,tracked=ci&&headsetTracksEyes(d,inst,ci->systemId);
+     t=beamng_triple::forHeadset(t,tracked);
+     logLine(t.gaze?"M8.61 eye tracking found: the focus view follows the eyes":
+             wanted?"M8.61 no eye tracking on this headset: fixed focus view":"M8.61 FollowGaze=false: fixed focus view");
      // WideResolution: the runtime's own per-eye size (not the narrowed one this layer reports).
      {uint32_t n=0;std::array<XrViewConfigurationView,2> rv{};for(auto& v:rv)v.type=XR_TYPE_VIEW_CONFIGURATION_VIEW;
       uint32_t fw=0,fh=0;
       if(d.enumerateViews&&ci&&XR_SUCCEEDED(d.enumerateViews(inst,ci->systemId,XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,2,&n,rv.data()))&&n>=1){
        fw=rv[0].recommendedImageRectWidth;fh=rv[0].recommendedImageRectHeight;}
       const bool fixed=t.middleWidth&&t.middleHeight;
-      // BeamNG renders VR at 50% and upscales with FSR unless RenderScale changes it.
-      const double renderScale=tripleNumber("BEAMNG_VRS_RENDER_SCALE",0.5,0.25,1);
       // M8.58: with [Scissor] the wide views only cover the kept part, at the same detail.
       double keepW=1,keepH=1;beamng_triple::wideKeep(tripleCut().data(),keepW,keepH);
-      const bool moved=beamng_triple::resolveWideSize(t,fw,fh,renderScale,keepW,keepH);
+      const bool moved=beamng_triple::resolveWideSize(t,fw,fh,keepW,keepH);
       if(keepW<1||keepH<1){const auto& c=tripleCut();char k[300]{};sprintf_s(k,sizeof(k),
         "M8.58 quad views scissor: eyes keep %.0f%%/%.0f%% x %.0f%%/%.0f%%, wide views %.0f%% x %.0f%% of their uncut size",
         100*(1-c[0].left-c[0].right),100*(1-c[1].left-c[1].right),100*(1-c[0].top-c[0].bottom),100*(1-c[1].top-c[1].bottom),100*keepW,100*keepH);logLine(k);}
@@ -997,8 +1155,12 @@ extern "C" XRAPI_ATTR XrResult XRAPI_CALL probeCreateSession(XrInstance inst,con
      tfx.middleWidth=t.middleWidth;tfx.middleHeight=t.middleHeight;
      beamng_d3d12::attach(b->device,b->queue,logLine,m817Verbose(),beamng_d3d12::Foveation{},tfx);
      if(beamng_triple_d3d12::init(b->device,b->queue,logLine)){
-      {std::lock_guard<std::mutex> g(stateMutex);tripleSettings=t;tripleSession=*session;tripleGaze=beamng_triple::GazeFilter{};tripleFovResolved=false;
+      {std::lock_guard<std::mutex> g(stateMutex);tripleSettings=t;silentTracker={};followWidth=t.sharpWidth;followHeight=t.sharpHeight;tripleSession=*session;tripleGaze=beamng_triple::GazeFilter{};tripleFovResolved=false;
        tripleFullValid=false;tripleOutFailed=false;}
+      {std::lock_guard<std::mutex> g(syncMutex);openScriptLink();tracker.reset();marksAtLocate=0;syncStats=SyncStats{};
+       halfRate=beamng_sync::HalfRateControl{};
+       char v[16]{};const DWORD n=beamng_config::read("BEAMNG_VRS_TRIPLE_HALF_RATE",v,sizeof(v));
+       halfRate.mode=n&&!strcmp(v,"on")?beamng_sync::HalfRate::on:n&&!strcmp(v,"auto")?beamng_sync::HalfRate::automatic:beamng_sync::HalfRate::off;}
       tripleActive=true;
       double hx=1,hy=1;beamng_triple::middleHalf(t,hx,hy);
       char m[300]{};sprintf_s(m,sizeof(m),"M8.55 quad views active: focus %.0f%%x%.0f%% gaze=%d shape=%s wide=%s",
@@ -1144,6 +1306,7 @@ extern "C" XRAPI_ATTR XrResult XRAPI_CALL probeWaitFrame(XrSession session,const
  if(XR_SUCCEEDED(r))beamng_d3d12::frameWaited(double(waitEnd.QuadPart-waitStart.QuadPart)*1000.0/double(freq.QuadPart),
    state&&state->predictedDisplayPeriod>0?double(state->predictedDisplayPeriod)/1e6:0.0);
  if(XR_SUCCEEDED(r)&&state){
+  if(state->predictedDisplayPeriod>0)displayPeriodMs=double(state->predictedDisplayPeriod)/1e6;
   std::lock_guard<std::mutex> g(stateMutex);auto it=sessions.find(session);
   if(it!=sessions.end())it->second.displayTime=state->predictedDisplayTime;
  }
@@ -1180,7 +1343,7 @@ extern "C" XRAPI_ATTR XrResult XRAPI_CALL probeEnumerateViewConfigurationViews(X
  const XrResult r=d.enumerateViews(instance,system,type,capacity,count,views);
  // M8.54: the eyes render only the sharp window; the output keeps the runtime's size.
  if(XR_SUCCEEDED(r)&&views&&count&&*count>=2&&capacity>=2&&type==XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO&&tripleConfigured().enabled){
-  const auto& t=tripleConfigured();
+  const auto t=beamng_triple::forHeadset(tripleConfigured(),headsetTracksEyes(d,instance,system));
   {std::lock_guard<std::mutex> g(stateMutex);
    // M8.58: the composed eye covers only what [Scissor] keeps.
    const auto& cut=tripleCut();
@@ -1214,7 +1377,8 @@ void tripleWriteFov(double fov,uint32_t width,uint32_t height){
  if(!n||n>=p.size()){logLine("M8.55 quad views WARNING: no wide-view FOV file named by the launcher");return;}
  p.resize(n);
  const std::wstring temp=p+L".tmp";
- char text[128]{};const int len=sprintf_s(text,sizeof(text),"fov=%.3f\nwidth=%u\nheight=%u\n",fov,width,height);
+ uint32_t port,key;{std::lock_guard<std::mutex> g(syncMutex);port=scriptLink.port;key=scriptLink.key;}
+ char text[160]{};const int len=sprintf_s(text,sizeof(text),"fov=%.3f\nwidth=%u\nheight=%u\nport=%u\nkey=%u\n",fov,width,height,port,key);
  const HANDLE file=CreateFileW(temp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
  DWORD written=0;
  const bool ok=file!=INVALID_HANDLE_VALUE && WriteFile(file,text,DWORD(len),&written,nullptr) && written==DWORD(len);
@@ -1235,6 +1399,10 @@ extern "C" XRAPI_ATTR XrResult XRAPI_CALL probeLocateViews(XrSession session,con
  if(!d.locateViews)return XR_ERROR_FUNCTION_UNSUPPORTED;
  XrResult r=d.locateViews(session,info,state,capacity,count,views);
  if(XR_SUCCEEDED(r)&&info&&views&&count&&*count>=1&&capacity>=1&&poseTraceOn())poseTrace("locateViews L",info->displayTime,&views[0].pose,(void*)info->space);
+ if(tripleActive&&testSwayDegrees()>0&&XR_SUCCEEDED(r)&&info&&views&&count)for(uint32_t i=0;i<*count&&i<capacity;++i)testSway(views[i].pose,info->displayTime);
+ if(tripleActive&&testCant()>0&&XR_SUCCEEDED(r)&&views&&count&&*count>=2&&capacity>=2)for(int i=0;i<2;++i){
+  const double a=(i?-1:1)*testCant()*3.14159265358979323846/360;
+  views[i].pose.orientation=qMul(views[i].pose.orientation,XrQuaternionf{0,float(std::sin(a)),0,float(std::cos(a))});}
  // Everything below, the gaze projection included, then sees the kept views.
  if(crop&&XR_SUCCEEDED(r)&&info&&info->viewConfigurationType==XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO&&views&&count&&*count>=2&&capacity>=2){
   for(int i=0;i<2;++i)m844CropFov(views[i].fov,margins[i]);
@@ -1254,11 +1422,26 @@ extern "C" XRAPI_ATTR XrResult XRAPI_CALL probeLocateViews(XrSession session,con
   if(tset.middle&&d.locateSpace){
    HeadSample first{},prev{},last{};{std::lock_guard<std::mutex> g(headMutex);first=firstHead;prev=prevHead;last=lastHead;}
    // prev is for the frame before only when this display time is the newest one seen.
-   const HeadSample& h=(last.valid&&last.time==info->displayTime&&prev.valid&&prev.time<info->displayTime&&prev.base==info->space)?prev:first;
+   // M8.59: the pose the script reported, when it does; the display-time rule otherwise.
+   HeadSample told{};
+   {std::lock_guard<std::mutex> g(syncMutex);beamng_sync::Sample s{};
+    drainScript();
+    const uint64_t marks=tracker.marks(),fresh=marks-marksAtLocate;marksAtLocate=marks;
+    ++syncStats.frames;++(fresh==0?syncStats.none:fresh==1?syncStats.one:syncStats.more);
+    if(tracker.head(s)&&s.base==uint64_t(info->space)&&std::llabs(info->displayTime-s.time)<200000000)
+     told={XrSpace(s.space),XrSpace(s.base),s.time,{{float(s.q.x),float(s.q.y),float(s.q.z),float(s.q.w)},{float(s.p[0]),float(s.p[1]),float(s.p[2])}},true};}
+   if(told.valid){ // How far off the display-time rule would have been.
+    const HeadSample& old=(last.valid&&last.time==info->displayTime&&prev.valid&&prev.time<info->displayTime&&prev.base==info->space)?prev:first;
+    const auto& a=old.pose.orientation;const auto& b=told.pose.orientation;
+    const double off=beamng_sync::angleDeg({a.x,a.y,a.z,a.w},{b.x,b.y,b.z,b.w});
+    std::lock_guard<std::mutex> g(syncMutex);syncStats.oldSum+=off;syncStats.oldMax=std::max(syncStats.oldMax,off);
+   }
+   const HeadSample& h=told.valid?told:(last.valid&&last.time==info->displayTime&&prev.valid&&prev.time<info->displayTime&&prev.base==info->space)?prev:first;
    XrSpaceLocation now{XR_TYPE_SPACE_LOCATION};
-   if(h.valid&&h.base==info->space&&(h.time==info->displayTime||&h==&prev)&&
+   if(h.valid&&h.base==info->space&&(h.time==info->displayTime||&h==&prev||&h==&told)&&
       XR_SUCCEEDED(d.locateSpace(h.space,info->space,info->displayTime,&now))&&
       (now.locationFlags&XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)&&(now.locationFlags&XR_SPACE_LOCATION_POSITION_VALID_BIT)){
+    testSway(now.pose,info->displayTime);
     const auto q=qMul(h.pose.orientation,qConj(now.pose.orientation));
     const double angle=2.0*std::acos(std::min(1.0,std::fabs(double(q.w))))*180.0/3.14159265358979;
     for(int i=0;i<2;++i)views[i].pose=moveWithHead(views[i].pose,now.pose,h.pose);
@@ -1269,12 +1452,16 @@ extern "C" XRAPI_ATTR XrResult XRAPI_CALL probeLocateViews(XrSession session,con
       (unsigned long long)n,(unsigned long long)fromPrev,sumAngle/double(n%5400==0?5400:1),maxAngle);logLine(msg);if(n%5400==0){maxAngle=0;sumAngle=0;fromPrev=0;}}
    }
   }
+  {std::lock_guard<std::mutex> g(syncMutex);
+   auto& served=servedPoses[++servedSerial%servedPoses.size()];
+   served.serial=servedSerial;for(int i=0;i<2;++i)served.orientation[i]=views[i].pose.orientation;
+   beamng_d3d12::setPoseSerial(servedSerial);}
   // M8.58: [Scissor] cuts the composed eye's edges; the focus window stays inside the rest.
   const auto& cut=tripleCut();
   std::array<XrFovf,2> full{angles(beamng_triple::cutTangents(tangents(views[0].fov),cut[0])),
                             angles(beamng_triple::cutTangents(tangents(views[1].fov),cut[1]))};
   double gx[2]{},gy[2]{};uint32_t valid=0;
-  if(tset.gaze&&gs.ready&&gs.gazeSpace&&d.locateSpace&&state&&(state->viewStateFlags&XR_VIEW_STATE_ORIENTATION_VALID_BIT)){
+  if(tset.gaze&&!testNoGaze()&&gs.ready&&gs.gazeSpace&&d.locateSpace&&state&&(state->viewStateFlags&XR_VIEW_STATE_ORIENTATION_VALID_BIT)){
    XrSpaceLocation gaze{XR_TYPE_SPACE_LOCATION};
    if(XR_SUCCEEDED(d.locateSpace(gs.gazeSpace,info->space,info->displayTime,&gaze))&&(gaze.locationFlags&XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)){
     const V3 forward=rotateQ(gaze.pose.orientation,{0.f,0.f,-1.f});
@@ -1288,7 +1475,9 @@ extern "C" XRAPI_ATTR XrResult XRAPI_CALL probeLocateViews(XrSession session,con
    }
   }
   double cx[2]{},cy[2]{};
-  double autoFov=0;
+  {const auto& a=views[0].pose.orientation;const auto& b=views[1].pose.orientation;
+   const beamng_triple::Quat eyes[2]{{a.x,a.y,a.z,a.w},{b.x,b.y,b.z,b.w}};beamng_triple::straightAhead(eyes,cx,cy);}
+  double autoFov=0;int widened=0;
   {std::lock_guard<std::mutex> g(stateMutex);
    tripleFull=full;tripleFullValid=true;
    // WideFov=auto: sized once so each eye's wide view, facing that eye's way, covers its
@@ -1304,8 +1493,15 @@ extern "C" XRAPI_ATTR XrResult XRAPI_CALL probeLocateViews(XrSession session,con
     tripleSettings.middleFov=autoFov;tripleFovResolved=true;
    }
    if(tset.gaze){tripleGaze.update(gx,gy,valid,tset.deadZone,GetTickCount64());
-    for(int i=0;i<2;++i){cx[i]=tripleGaze.cx[i];cy[i]=tripleGaze.cy[i];}}
+    if(tripleGaze.seeded)for(int i=0;i<2;++i){cx[i]=tripleGaze.cx[i];cy[i]=tripleGaze.cy[i];}
+    const bool wide=silentTracker.widen((valid&3u)==3u,GetTickCount64());
+    const double w=wide?beamng_triple::fixedShare(tset.fixedWidth,followWidth):followWidth,
+                 h=wide?beamng_triple::fixedShare(tset.fixedHeight,followHeight):followHeight;
+    if(w!=tset.sharpWidth||h!=tset.sharpHeight){widened=wide?1:2;
+     tripleSettings.sharpWidth=tset.sharpWidth=w;tripleSettings.sharpHeight=tset.sharpHeight=h;}}
   }
+  if(widened)logLine(widened==1?"M8.61 WARNING: the headset reports eye tracking but sends no gaze; the focus view is widened and stays centred. Turn eye tracking on, or set [QuadViews] FollowGaze=false for a sharper fixed view":
+                                "M8.61 gaze found: the focus view is small again and follows the eyes");
   if(autoFov>0){
    tripleWriteFov(autoFov,tset.middleWidth,tset.middleHeight);
    char msg[200]{};sprintf_s(msg,sizeof(msg),"M8.55 wide views FOV %s: %.1f deg horizontal for %ux%u",tset.middleFov>0?"from the INI":"auto",autoFov,tset.middleWidth,tset.middleHeight);logLine(msg);

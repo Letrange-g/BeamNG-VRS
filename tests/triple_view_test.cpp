@@ -3,6 +3,7 @@
 #include "triple_view.hpp"
 #include <cassert>
 #include <cmath>
+#include <utility>
 using namespace beamng_triple;
 static bool near(double a, double b, double e = 1e-6) { return std::fabs(a - b) <= e; }
 int main() {
@@ -37,6 +38,41 @@ int main() {
  g.update(bx, gy, 0, 0.03, 600);
  assert(!g.seeded && near(g.cx[0], 0) && near(g.cy[1], 0));
 
+ // M8.61: headsets without eye tracking get a larger, fixed window.
+ {
+  Settings c;
+  auto t = forHeadset(c, true); assert(t.gaze && near(t.sharpWidth, 0.35));
+  t = forHeadset(c, false); assert(!t.gaze && near(t.sharpWidth, 0.5) && near(t.sharpHeight, 0.5));
+  c.sharpWidth = 0.7; c.fixedHeight = 0.4;
+  t = forHeadset(c, false); assert(near(t.sharpWidth, 0.7) && near(t.sharpHeight, 0.4));
+  c.gaze = false; assert(!forHeadset(c, true).gaze);
+  SilentTracker q;
+  assert(!q.widen(false, 100) && !q.widen(false, 15000) && q.widen(false, 15100));
+  assert(!q.widen(true, 15200) && !q.widen(false, 90000));
+ }
+ // Straight ahead: 0 for parallel eyes at any head pose; angled eyes meet at one direction.
+ {
+  const double d = 3.14159265358979323846 / 180;
+  const auto mulq = [](const Quat& a, const Quat& b) { return Quat{a.w*b.x+a.x*b.w+a.y*b.z-a.z*b.y, a.w*b.y-a.x*b.z+a.y*b.w+a.z*b.x,
+    a.w*b.z+a.x*b.y-a.y*b.x+a.z*b.w, a.w*b.w-a.x*b.x-a.y*b.y-a.z*b.z}; };
+  const Quat head = mulq({0, std::sin(35*d), 0, std::cos(35*d)}, {std::sin(-12*d), 0, 0, std::cos(-12*d)});
+  double ax[2], ay[2];
+  const Quat same[2]{head, head}; straightAhead(same, ax, ay);
+  for(int i = 0; i < 2; ++i) assert(near(ax[i], 0, 1e-9) && near(ay[i], 0, 1e-9));
+  const Quat out[2]{mulq(head, {0, std::sin(5*d), 0, std::cos(5*d)}), mulq(head, {0, -std::sin(5*d), 0, std::cos(5*d)})};
+  straightAhead(out, ax, ay); // each eye 10 degrees outward: ahead is 10 degrees inward
+  assert(near(ax[0], std::tan(10*d), 1e-9) && near(ax[1], -std::tan(10*d), 1e-9) && near(ay[0], 0, 1e-9));
+ }
+ // Fields of view from narrow to very wide, square and not: the wide views cover each eye.
+ for(const Tangents f : {Tangents{-1.0, 0.9, 1.0, -1.0}, Tangents{-1.4, 0.95, 0.96, -1.4}, Tangents{-2.6, 1.0, 1.1, -1.1}, Tangents{-1.1, 1.1, 1.3, -1.2}})
+  for(const double aspect : {0.8, 1.0, 1.3}) {
+   Settings v; v.middleHeight = 1000; v.middleWidth = uint32_t(1000 * aspect);
+   const Tangents both[2]{f, f}; const Quat id[2]{};
+   v.middleFov = autoMiddleFov(both, id, id[0], v.middleWidth, v.middleHeight);
+   double a = 0, b = 0; middleHalf(v, a, b);
+   assert(near(coverage(f, a, b), 1, 1e-9));
+  }
+
  // Coverage of the middle view.
  Settings s; s.middleFov = 90; s.middleWidth = 1000; s.middleHeight = 1000;
  double hx = 0, hy = 0; middleHalf(s, hx, hy);
@@ -68,21 +104,33 @@ int main() {
  double m[3]{};
  for(int r = 0; r < 3; ++r) m[r] = rows[r][0] * f[0] + rows[r][1] * f[1] + rows[r][2] * f[2];
  assert(near(m[0], -1, 1e-6) && near(m[1], 0, 1e-6) && near(m[2], 0, 1e-6));
- {Settings w; resolveWideSize(w, 5190, 4168); assert(w.middleWidth == 1298 && w.middleHeight == 1042);}
+ {Settings w; assert(resolveWideSize(w, 5190, 4168)); assert(w.middleWidth >= 1298 && w.middleWidth <= 1330 && w.middleHeight == 1042);}
  {Settings w; w.wideScale = 0.5; resolveWideSize(w, 5190, 4168); assert(w.middleWidth == 2596 && w.middleHeight == 2084);}
  {Settings w; w.wideScale = 0.1; resolveWideSize(w, 1000, 900); assert(w.middleWidth == 256 && w.middleHeight == 256);}
  {Settings w; w.middleWidth = 1280; w.middleHeight = 880; resolveWideSize(w, 5190, 4168); assert(w.middleWidth == 1280 && w.middleHeight == 880);}
  {Settings w; w.sharpWidth = 0.25; w.sharpHeight = 0.25; assert(resolveWideSize(w, 5190, 4168));
-  assert(w.middleWidth != 1298 && !wideSizeClashes(w.middleWidth, w.middleHeight, 1298, 1042, 0.5));}
- {Settings w; assert(!resolveWideSize(w, 5190, 4168)); assert(w.middleWidth == 1298);}
- {Settings w; w.sharpWidth = 0.5; w.sharpHeight = 0.5; resolveWideSize(w, 5190, 4168, 1.0); // 2595x2084 at half: 1297.5x1042
-  assert(!wideSizeClashes(w.middleWidth, w.middleHeight, 2595, 2084, 1.0));}
+  assert(w.middleWidth != 1298 && !wideSizeClashes(w.middleWidth, w.middleHeight, 1298, 1042));}
+ // Larger than the focus view: nothing the game makes for it can match, so it stays as asked.
+ {Settings w; w.wideScale = 0.40; assert(!resolveWideSize(w, 4360, 4360)); assert(w.middleWidth == 1744 && w.middleHeight == 1744);}
+ // Fixed focus view, DLSS at 80 %: 2180 * 0.8 = 1744, the wide size asked for. No upscaling
+ // setting may give the wide size, whatever the headset's shape.
+ for(const auto& [fw, fh] : {std::pair<uint32_t, uint32_t>{4360, 4360}, {5190, 4168}, {3096, 3312}, {2064, 2208}, {4312, 5104}})
+  for(const double focus : {0.35, 0.5, 0.7}) for(const double share : {0.25, 0.4, 0.5}) {
+   Settings w; w.sharpWidth = w.sharpHeight = focus; w.wideScale = share; resolveWideSize(w, fw, fh);
+   const uint32_t iw = scaledSize(fw, focus), ih = scaledSize(fh, focus);
+   for(int k = 100; k <= 1000; ++k) {
+    const long cw = std::lround(iw * k / 1000.0), ch = std::lround(ih * k / 1000.0);
+    assert(!(cw == long(w.middleWidth) && (ch == long(w.middleHeight) || ch == long(w.middleHeight) + 2)));
+   }
+  }
+ {Settings w; w.sharpWidth = 0.5; w.sharpHeight = 0.5; resolveWideSize(w, 5190, 4168); // 2595x2084 at half: 1297.5x1042
+  assert(!wideSizeClashes(w.middleWidth, w.middleHeight, 2595, 2084));}
  {Settings w; resolveWideSize(w, 0, 0); assert(w.middleWidth == 1280 && w.middleHeight == 880);}
  // M8.58 [Scissor] in quad views (defaults: top/bottom 0.30, outer edges 0.10, nose 0).
  {const Cut cut[2]{{0.30, 0.30, 0.10, 0}, {0.30, 0.30, 0, 0.10}};
   double kw = 0, kh = 0; wideKeep(cut, kw, kh);
   assert(near(kw, 1.0, 1e-9) && near(kh, 0.40, 1e-9)); // symmetric frusta: only top/bottom shrink them
-  Settings w; resolveWideSize(w, 5190, 4168, 0.5, kw, kh);
+  Settings w; resolveWideSize(w, 5190, 4168, kw, kh);
   assert(w.middleWidth == 1298 && w.middleHeight == 416);
   const Tangents f{-1.2, 0.8, 1.0, -1.0};
   const Tangents k = cutTangents(f, cut[0]);

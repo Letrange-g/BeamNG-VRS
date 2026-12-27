@@ -12,6 +12,7 @@
 #include "lens_mask.hpp"
 #include "frame_pacing.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -109,6 +110,7 @@ ID3D12CommandQueue* gameQueue=nullptr;ID3D12QueryHeap* stampHeap=nullptr;ID3D12R
 const uint64_t* stampMapped=nullptr;ID3D12Fence* stampFence=nullptr;uint64_t stampValue=0;double ticksPerMs=0;
 std::mutex stampMutex;
 uint64_t busyTicks=0,ourTicks=0,submissions=0,stampSkipped=0;
+uint64_t busyTotal=0,busyTotalSeen=0;std::atomic<double> gpuSmoothMs{0}; // M8.59, for HalfRate=auto.
 unsigned gpuFrames=0,gpuReports=0;
 // M8.52: frame pacing over the same window as the GPU report (see frame_pacing.hpp).
 double pacingIntervalMs=0,pacingIntervalSqMs=0,pacingWaitMs=0,pacingPeriodMs=0;
@@ -134,6 +136,12 @@ MiddleTarget middleChosen[2]{};
 uint32_t middleStreak[2]{};
 uint32_t middleSwitchLogs=0,middleStaleLogs=0;
 bool middleStale[2]{};
+// M8.59: the wide views each open command list draws. The pose serial is taken when the list is
+// submitted: the game records the wide views before it asks for the frame's eye poses
+// (measured), but submits them after.
+std::atomic<uint64_t> poseSerial{0};
+std::unordered_map<ID3D12CommandList*,std::unordered_set<uint64_t>> middleRecorded; // Guarded by middleMutex.
+std::unordered_map<uint64_t,uint64_t> middleSerials; // Per target, its newest submitted drawing.
 // M8.55 quad views: two wide views, one per eye, told apart by height: the right
 // eye's is two rows taller (see the launcher's Lua mod). -1: not a wide view.
 int wideIndex(uint32_t width,uint32_t height){
@@ -252,6 +260,7 @@ void bind(ID3D12GraphicsCommandList* list,SIZE_T first,UINT count,bool renderPas
   const uint64_t now=frameCounter.load(std::memory_order_relaxed);
   if(eightBit(t.format)){auto& l=middleLast[wide];l.resource=t.resource;l.format=t.format;l.bindFrame=now;}
   if(t.resource==middleChosen[wide].resource)middleChosen[wide].bindFrame=now;
+  if(eightBit(t.format))middleRecorded[reinterpret_cast<ID3D12CommandList*>(list)].insert(t.resource);
  }
  if(!diagnostics && !foveating)return;
  std::lock_guard<std::mutex> g(statsMutex);
@@ -381,11 +390,60 @@ void collectStamps(){
   if(!st.pending || st.value>done)continue;
   st.pending=false;
   const uint64_t a=stampMapped[2*i],b=stampMapped[2*i+1];
-  if(b>a && b-a<uint64_t(ticksPerMs*1000.0))(st.ours?ourTicks:busyTicks)+=b-a;
+  if(b>a && b-a<uint64_t(ticksPerMs*1000.0)){(st.ours?ourTicks:busyTicks)+=b-a;if(!st.ours)busyTotal+=b-a;}
+ }
+}
+
+// M8.59: the D3D12 runtime gives every command list its own copy of the vtable, taken when the
+// list is created. Lists the game made before the hooks were installed (measured: 22 of 54)
+// therefore stayed unhooked for good, and the game spreads its passes over all of them:
+// their eye passes got no shading rate, and their wide views were never seen. A submitted
+// list is closed, so it is caught up here, before the game records into it again.
+template<class T> bool adopt(const T* slot,T hook,T next){
+ if(*slot==hook)return false;
+ if(!next||*slot!=next)return false; // Someone else's function: leave it.
+ T chained=nullptr;return patch(slot,hook,chained);
+}
+std::atomic<uint32_t> adoptedLists{0};
+void adoptLists(UINT count,ID3D12CommandList* const* lists){
+ for(UINT i=0;i<count;++i){
+  if(!lists[i])continue;
+  const auto type=ID3D12CommandList_GetType(lists[i]);
+  if(type!=D3D12_COMMAND_LIST_TYPE_DIRECT)continue;
+  auto* list=reinterpret_cast<ID3D12GraphicsCommandList*>(lists[i]);
+  if(list->lpVtbl->OMSetRenderTargets==decltype(ID3D12GraphicsCommandListVtbl::OMSetRenderTargets)(&hookOMSetRenderTargets))continue;
+  const bool done=adopt(&list->lpVtbl->OMSetRenderTargets,decltype(ID3D12GraphicsCommandListVtbl::OMSetRenderTargets)(&hookOMSetRenderTargets),nextOMSetRenderTargets);
+  if(!done)continue;
+  adopt(&list->lpVtbl->RSSetScissorRects,decltype(ID3D12GraphicsCommandListVtbl::RSSetScissorRects)(&hookRSSetScissorRects),nextRSSetScissorRects);
+  adopt(&list->lpVtbl->Reset,decltype(ID3D12GraphicsCommandListVtbl::Reset)(&hookReset),nextReset);
+  adopt(&list->lpVtbl->ResourceBarrier,decltype(ID3D12GraphicsCommandListVtbl::ResourceBarrier)(&hookResourceBarrier),nextResourceBarrier);
+  if(nextBeginRenderPass){
+   ID3D12GraphicsCommandList4* list4=nullptr;
+   if(SUCCEEDED(ID3D12GraphicsCommandList_QueryInterface(list,IID_ID3D12GraphicsCommandList4,reinterpret_cast<void**>(&list4)))){
+    adopt(&list4->lpVtbl->BeginRenderPass,decltype(ID3D12GraphicsCommandList4Vtbl::BeginRenderPass)(&hookBeginRenderPass),nextBeginRenderPass);
+    ID3D12GraphicsCommandList4_Release(list4);
+   }
+  }
+  const uint32_t n=adoptedLists.fetch_add(1,std::memory_order_relaxed)+1;
+  if(n==1||n==10||n==100){char m[120]{};sprintf_s(m,"M8.59 command lists made before the hooks: %u hooked now",n);log(m);}
+ }
+}
+
+// M8.59: the wide pictures recorded in these lists are now on the queue.
+void commitWideSerials(UINT count,ID3D12CommandList* const* lists){
+ if(ownSubmit || !middleWidth.load(std::memory_order_relaxed))return;
+ std::lock_guard<std::mutex> g(middleMutex);
+ if(middleRecorded.empty())return;
+ for(UINT i=0;i<count;++i){
+  const auto it=middleRecorded.find(lists[i]);
+  if(it==middleRecorded.end())continue;
+  for(const uint64_t resource:it->second)middleSerials[resource]=poseSerial.load(std::memory_order_relaxed);
+  middleRecorded.erase(it);
  }
 }
 
 void STDMETHODCALLTYPE hookExecute(ID3D12CommandQueue* queue,UINT count,ID3D12CommandList* const* lists){
+ if(lists){commitWideSerials(count,lists);if(!ownSubmit)adoptLists(count,lists);}
  if(queue!=gameQueue || !count || count>62){nextExecute(queue,count,lists);return;}
  std::lock_guard<std::mutex> g(stampMutex);
  if(!stampFence){nextExecute(queue,count,lists);return;}
@@ -872,14 +930,24 @@ void frameWaited(double waitMs,double periodMs){
 bool middleTarget(int view,MiddleTarget& out){
  if(view<0||view>1)return false;
  std::lock_guard<std::mutex> g(middleMutex);
- const auto& last=middleChosen[view];
+ auto& last=middleChosen[view];
  if(!last.resource)return false;
+ const auto serialOf=[](uint64_t resource){const auto it=middleSerials.find(resource);return it==middleSerials.end()?uint64_t(0):it->second;};
+ // M8.59: the game now and then moves a view to another target of the same size. Once a
+ // drawing of the new one was submitted without one of the old, the old holds an outdated
+ // picture: follow at once (at half rate the per-frame streak below never builds up).
+ if(const auto& cand=middleLast[view];cand.resource&&cand.resource!=last.resource&&serialOf(cand.resource)>serialOf(last.resource)){
+  last=cand;middleStreak[view]=0;
+ }
  out=last;
  const auto it=middleStates.find(last.resource);
  // Never transitioned: a render target is created and drawn in RENDER_TARGET state.
  out.state=it!=middleStates.end()?it->second:uint32_t(D3D12_RESOURCE_STATE_RENDER_TARGET);
+ out.serial=serialOf(last.resource);
  return true;
 }
+void setPoseSerial(uint64_t serial){poseSerial.store(serial,std::memory_order_relaxed);}
+double gameGpuMs(){return gpuSmoothMs.load(std::memory_order_relaxed);}
 uint64_t frameCount(){return frameCounter.load(std::memory_order_relaxed);}
 void executeOwn(void* queue,void* list){
  auto* q=static_cast<ID3D12CommandQueue*>(queue);
@@ -958,6 +1026,10 @@ void frame(){
     pacingIntervalMs+=ms;pacingIntervalSqMs+=ms*ms;++pacingFrames;}
    lastFrameEnd=now;
    if(stampFence)collectStamps();
+   if(stampFence && ticksPerMs>0){
+    const double ms=double(busyTotal-busyTotalSeen)/ticksPerMs,was=gpuSmoothMs.load(std::memory_order_relaxed);
+    busyTotalSeen=busyTotal;gpuSmoothMs.store(was>0?was+(ms-was)*0.05:ms,std::memory_order_relaxed);
+   }
    if(stampFence && ++gpuFrames>=(gpuReports?900u:300u)){
     ++gpuReports;gn=gpuFrames;busy=busyTicks;ours=ourTicks;subs=submissions;skipped=stampSkipped;
     gpuFrames=0;busyTicks=ourTicks=submissions=0;

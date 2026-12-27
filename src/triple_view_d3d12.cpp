@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 namespace beamng_triple_d3d12 {
@@ -53,7 +54,9 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
   if (m.z < -1e-4) {
    const float2 t = m.xy / -m.z;
    const float2 muv = float2(0.5 + 0.5 * t.x / middle.x, 0.5 - 0.5 * t.y / middle.y);
-   if (all(muv >= 0) && all(muv <= 1)) color = convert(middleTex.SampleLevel(linearClamp, muv, 0).rgb, flags.z);
+   // A view drawn a frame earlier is turned to this frame's direction (M8.59), which can
+   // uncover a sliver at one edge: the sampler repeats the edge pixels there.
+   if (all(muv >= -0.06) && all(muv <= 1.06)) color = convert(middleTex.SampleLevel(linearClamp, muv, 0).rgb, flags.z);
   }
  }
  const float2 wuv = float2((tx - winTan.x) / (winTan.y - winTan.x), (winTan.z - ty) / (winTan.z - winTan.w));
@@ -89,7 +92,14 @@ ID3D12DescriptorHeap* srvHeap = nullptr; UINT srvIncrement = 0;
 ID3D12DescriptorHeap* rtvHeap = nullptr; UINT rtvIncrement = 0;
 std::unordered_map<uint64_t, UINT> rtvSlots;
 constexpr UINT rtvCount = 16;
-Sharp sharp[2]{};
+// The last three released images per swapchain, so the one being composed stays untouched.
+struct Released { Sharp image[3]; int current = -1; };
+struct EyeCopies { std::unordered_map<uint64_t,Released> byKey; uint64_t newest = 0, pinnedKey = 0; int pinned = -1; };
+EyeCopies eyeCopies[2]{};
+struct Kept { Sharp image; uint64_t serial = 0, frame = 0; };
+Kept kept[2]{};
+std::wstring dumpFolder;
+unsigned dumpIndex = 0;
 std::atomic<uint64_t> composed{0}, skipped{0};
 
 void log(const char* msg) { if(logFn) logFn(msg); }
@@ -210,8 +220,7 @@ bool ensurePipeline(DXGI_FORMAT format) {
 }
 
 // Caller holds mutex.
-bool ensureSharp(int eye, const D3D12_RESOURCE_DESC& source) {
- Sharp& s = sharp[eye];
+bool ensureSharp(Sharp& s, const D3D12_RESOURCE_DESC& source) {
  if(s.copy && s.desc.Width == source.Width && s.desc.Height == source.Height && s.desc.Format == source.Format) return true;
  if(s.copy) { ID3D12Resource_Release(s.copy);s.copy = nullptr;s.valid = false; }
  D3D12_HEAP_PROPERTIES heap{};heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -282,16 +291,29 @@ bool init(void* d, void* q, LogFn fn) {
 
 bool ready() { return isReady; }
 
-void captureEye(uint64_t texture, int eye) {
+void captureEye(uint64_t texture, int eye, uint64_t key) {
  if(!isReady || eye < 0 || eye > 1 || !texture) return;
  auto* source = reinterpret_cast<ID3D12Resource*>(uintptr_t(texture));
  D3D12_RESOURCE_DESC rd{};ID3D12Resource_GetDesc(source, &rd);
  if(rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || rd.SampleDesc.Count != 1 || rd.DepthOrArraySize != 1) return;
  std::lock_guard<std::mutex> g(mutex);
- if(!ensureSharp(eye, rd)) return;
+ auto& copies = eyeCopies[eye];
+ // A few swapchains at most; more means they were recreated. Copies may still be in use by
+ // the GPU, so this waits for the queue before letting them go.
+ if(copies.byKey.size() >= 4 && !copies.byKey.count(key)) {
+  if(ID3D12Fence_GetCompletedValue(fence) < fenceValue) {
+   ID3D12Fence_SetEventOnCompletion(fence, fenceValue, fenceEvent);
+   if(WaitForSingleObject(fenceEvent, 100) != WAIT_OBJECT_0) return;
+  }
+  for(auto& [k, old] : copies.byKey) for(auto& i : old.image) if(i.copy) ID3D12Resource_Release(i.copy);
+  copies.byKey.clear();copies.pinned = -1;
+ }
+ auto& released = copies.byKey[key];
+ const int next = (released.current + 1) % 3;
+ Sharp& sh = released.image[next];
+ if(!ensureSharp(sh, rd)) return;
  Slot* s = takeSlot();
  if(!s) { skipped.fetch_add(1);return; }
- Sharp& sh = sharp[eye];
  D3D12_RESOURCE_BARRIER before[2]{transition(source, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)};
  UINT n = 1;
  if(sh.state != D3D12_RESOURCE_STATE_COPY_DEST) before[n++] = transition(sh.copy, sh.state, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -303,12 +325,112 @@ void captureEye(uint64_t texture, int eye) {
  sh.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
  submit(*s);
  sh.valid = true;
+ released.current = next;
+ copies.newest = key;
 }
+
+void pinEyes(const uint64_t keys[2]) {
+ std::lock_guard<std::mutex> g(mutex);
+ for(int eye = 0; eye < 2; ++eye) {
+  auto& copies = eyeCopies[eye];
+  copies.pinned = -1;
+  for(const uint64_t key : {keys[eye], copies.newest}) {
+   const auto it = copies.byKey.find(key);
+   if(it == copies.byKey.end() || it->second.current < 0) continue;
+   copies.pinnedKey = key;copies.pinned = it->second.current;
+   break;
+  }
+ }
+}
+
+void keepWide(uint64_t serial[2]) {
+ serial[0] = serial[1] = 0;
+ if(!isReady) return;
+ std::lock_guard<std::mutex> g(mutex);
+ for(int eye = 0; eye < 2; ++eye) {
+  auto& k = kept[eye];
+  beamng_d3d12::MiddleTarget m{};
+  const uint64_t now = beamng_d3d12::frameCount();
+  // Copied only when a newer drawing of it reached the queue: the game may have reused
+  // the target since the last one.
+  const bool drawn = beamng_d3d12::middleTarget(eye, m) && now - m.bindFrame < 45 && (m.serial == 0 || m.serial != k.serial || !k.image.valid);
+  if(drawn) {
+   auto* source = reinterpret_cast<ID3D12Resource*>(uintptr_t(m.resource));
+   D3D12_RESOURCE_DESC rd{};ID3D12Resource_GetDesc(source, &rd);
+   Slot* s = rd.SampleDesc.Count == 1 && rd.DepthOrArraySize == 1 && rd.MipLevels == 1 && ensureSharp(k.image, rd) ? takeSlot() : nullptr;
+   if(s) {
+    const auto state = D3D12_RESOURCE_STATES(m.state);
+    D3D12_RESOURCE_BARRIER before[2]{};UINT n = 0;
+    if(!(state & D3D12_RESOURCE_STATE_COPY_SOURCE)) before[n++] = transition(source, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if(k.image.state != D3D12_RESOURCE_STATE_COPY_DEST) before[n++] = transition(k.image.copy, k.image.state, D3D12_RESOURCE_STATE_COPY_DEST);
+    if(n) ID3D12GraphicsCommandList_ResourceBarrier(s->list, n, before);
+    ID3D12GraphicsCommandList_CopyResource(s->list, k.image.copy, source);
+    n = 0;
+    if(!(state & D3D12_RESOURCE_STATE_COPY_SOURCE)) before[n++] = transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+    before[n++] = transition(k.image.copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    ID3D12GraphicsCommandList_ResourceBarrier(s->list, n, before);
+    k.image.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    submit(*s);
+    k.image.valid = true;k.serial = m.serial;k.frame = now;
+   }
+  }
+  serial[eye] = k.image.valid ? k.serial : 0;
+ }
+}
+
+void dumpNext(const wchar_t* folder) { std::lock_guard<std::mutex> g(mutex);dumpFolder = folder; }
+
+namespace {
+// Test aid. Caller holds mutex. Waits for the GPU, so frames hitch while it is used.
+bool dumpTexture(ID3D12Resource* source, const std::wstring& path) {
+ D3D12_RESOURCE_DESC rd{};ID3D12Resource_GetDesc(source, &rd);
+ D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};UINT64 size = 0;
+ ID3D12Device_GetCopyableFootprints(device, &rd, 0, 1, 0, &fp, nullptr, nullptr, &size);
+ D3D12_HEAP_PROPERTIES heap{};heap.Type = D3D12_HEAP_TYPE_READBACK;
+ D3D12_RESOURCE_DESC bd{};bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;bd.Width = size;bd.Height = 1;bd.DepthOrArraySize = 1;
+ bd.MipLevels = 1;bd.SampleDesc.Count = 1;bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+ ID3D12Resource* buffer = nullptr;
+ if(FAILED(ID3D12Device_CreateCommittedResource(device, &heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+    IID_ID3D12Resource, reinterpret_cast<void**>(&buffer)))) return false;
+ bool ok = false;
+ if(Slot* s = takeSlot()) {
+  const auto a = transition(source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  const auto b = transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+  ID3D12GraphicsCommandList_ResourceBarrier(s->list, 1, &a);
+  D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+  from.pResource = source;from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  to.pResource = buffer;to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;to.PlacedFootprint = fp;
+  ID3D12GraphicsCommandList_CopyTextureRegion(s->list, &to, 0, 0, 0, &from, nullptr);
+  ID3D12GraphicsCommandList_ResourceBarrier(s->list, 1, &b);
+  submit(*s);
+  ID3D12Fence_SetEventOnCompletion(fence, s->value, fenceEvent);
+  void* data = nullptr;
+  if(WaitForSingleObject(fenceEvent, 1000) == WAIT_OBJECT_0 && SUCCEEDED(ID3D12Resource_Map(buffer, 0, nullptr, &data))) {
+   FILE* f = nullptr;
+   if(!_wfopen_s(&f, path.c_str(), L"wb") && f) {
+    const uint32_t head[4]{uint32_t(rd.Width), rd.Height, uint32_t(rd.Format), fp.Footprint.RowPitch};
+    fwrite(head, sizeof(head), 1, f);
+    ok = fwrite(data, 1, size_t(size), f) == size_t(size);
+    fclose(f);
+   }
+   ID3D12Resource_Unmap(buffer, 0, nullptr);
+  }
+ }
+ ID3D12Resource_Release(buffer);
+ return ok;
+}
+} // namespace
 
 bool compose(const EyeInput eyes[2], const uint64_t outputs[2], bool middleWanted) {
  if(!isReady || !outputs[0] || !outputs[1]) return false;
  std::lock_guard<std::mutex> g(mutex);
- if(!sharp[0].valid || !sharp[1].valid) return false;
+ Sharp* sharp[2]{};
+ for(int eye = 0; eye < 2; ++eye) {
+  auto& copies = eyeCopies[eye];
+  const auto it = copies.byKey.find(copies.pinnedKey);
+  if(copies.pinned < 0 || it == copies.byKey.end() || !it->second.image[copies.pinned].valid) return false;
+  sharp[eye] = &it->second.image[copies.pinned];
+ }
  auto* out0 = reinterpret_cast<ID3D12Resource*>(uintptr_t(outputs[0]));
  D3D12_RESOURCE_DESC od{};ID3D12Resource_GetDesc(out0, &od);
  // A typeless output is written raw (UNORM); a typed one through its own format.
@@ -317,12 +439,11 @@ bool compose(const EyeInput eyes[2], const uint64_t outputs[2], bool middleWante
  if(!ensurePipeline(outFormat)) return false;
 
  // M8.55: each eye's own wide view; a view not drawn for 45 frames reads black.
- beamng_d3d12::MiddleTarget m[2]{};
  ID3D12Resource* middleResource[2]{};
  D3D12_RESOURCE_DESC md[2]{};
  for(int eye = 0; eye < 2; ++eye) {
-  if(middleWanted && beamng_d3d12::middleTarget(eye, m[eye]) && beamng_d3d12::frameCount() - m[eye].bindFrame < 45)
-   middleResource[eye] = reinterpret_cast<ID3D12Resource*>(uintptr_t(m[eye].resource));
+  if(middleWanted && kept[eye].image.valid && beamng_d3d12::frameCount() - kept[eye].frame < 45)
+   middleResource[eye] = kept[eye].image.copy;
   if(middleResource[eye]) ID3D12Resource_GetDesc(middleResource[eye], &md[eye]);
  }
 
@@ -335,11 +456,11 @@ bool compose(const EyeInput eyes[2], const uint64_t outputs[2], bool middleWante
 
  float sharpMode[2]{}, middleMode[2]{};
  for(int eye = 0; eye < 2; ++eye) {
-  const DXGI_FORMAT sf = viewFormat(sharp[eye].desc.Format, outSrgb && isTypeless(sharp[eye].desc.Format));
+  const DXGI_FORMAT sf = viewFormat(sharp[eye]->desc.Format, outSrgb && isTypeless(sharp[eye]->desc.Format));
   D3D12_SHADER_RESOURCE_VIEW_DESC v{};v.Format = sf;v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
   v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;v.Texture2D.MipLevels = 1;
   D3D12_CPU_DESCRIPTOR_HANDLE h = cpu;h.ptr += SIZE_T(base + eye * 2) * srvIncrement;
-  ID3D12Device_CreateShaderResourceView(device, sharp[eye].copy, &v, h);
+  ID3D12Device_CreateShaderResourceView(device, sharp[eye]->copy, &v, h);
   // The game's eye images hold sRGB-encoded colours.
   sharpMode[eye] = conversion(true, isSrgb(sf), outSrgb);
   D3D12_SHADER_RESOURCE_VIEW_DESC mv = v;
@@ -353,16 +474,6 @@ bool compose(const EyeInput eyes[2], const uint64_t outputs[2], bool middleWante
   ID3D12Device_CreateShaderResourceView(device, mr, &mv, h);
  }
 
- D3D12_RESOURCE_STATES middleState[2]{};
- bool middleBarrier[2]{};
- for(int eye = 0; eye < 2; ++eye) {
-  middleState[eye] = D3D12_RESOURCE_STATES(m[eye].state);
-  middleBarrier[eye] = middleResource[eye] && !(middleState[eye] & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-  if(middleBarrier[eye]) {
-   const auto b = transition(middleResource[eye], middleState[eye], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-   ID3D12GraphicsCommandList_ResourceBarrier(s->list, 1, &b);
-  }
- }
  ID3D12GraphicsCommandList_SetGraphicsRootSignature(s->list, rootSignature);
  ID3D12GraphicsCommandList_SetPipelineState(s->list, pipeline);
  ID3D12GraphicsCommandList_SetDescriptorHeaps(s->list, 1, &srvHeap);
@@ -378,7 +489,7 @@ bool compose(const EyeInput eyes[2], const uint64_t outputs[2], bool middleWante
   ID3D12GraphicsCommandList_RSSetViewports(s->list, 1, &vp);
   ID3D12GraphicsCommandList_RSSetScissorRects(s->list, 1, &sc);
   beamng_triple::Constants c = eyes[eye].constants;
-  const double sw = double(sharp[eye].desc.Width), sh = double(sharp[eye].desc.Height);
+  const double sw = double(sharp[eye]->desc.Width), sh = double(sharp[eye]->desc.Height);
   c.rect[0] = float(eyes[eye].rectX / sw);c.rect[1] = float(eyes[eye].rectY / sh);
   c.rect[2] = float((eyes[eye].rectX + eyes[eye].rectWidth) / sw);c.rect[3] = float((eyes[eye].rectY + eyes[eye].rectHeight) / sh);
   c.middle[3] = middleResource[eye] ? 1.f : 0.f;
@@ -388,19 +499,30 @@ bool compose(const EyeInput eyes[2], const uint64_t outputs[2], bool middleWante
   ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(s->list, 1, table);
   ID3D12GraphicsCommandList_DrawInstanced(s->list, 3, 1, 0, 0);
  }
- for(int eye = 0; eye < 2; ++eye)
-  if(middleBarrier[eye]) {
-   const auto b = transition(middleResource[eye], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, middleState[eye]);
-   ID3D12GraphicsCommandList_ResourceBarrier(s->list, 1, &b);
-  }
  submit(*s);
+ if(!dumpFolder.empty()) {
+  const std::wstring stem = dumpFolder + L"\\" + std::to_wstring(dumpIndex++) + L"_";
+  bool ok = true;
+  for(int eye = 0; eye < 2; ++eye) {
+   ok = dumpTexture(sharp[eye]->copy, stem + (eye ? L"R_focus.raw" : L"L_focus.raw")) && ok;
+   if(middleResource[eye]) ok = dumpTexture(middleResource[eye], stem + (eye ? L"R_wide.raw" : L"L_wide.raw")) && ok;
+   FILE* f = nullptr;
+   if(!_wfopen_s(&f, (stem + (eye ? L"R.txt" : L"L.txt")).c_str(), L"w") && f) {
+    const float* v = reinterpret_cast<const float*>(&eyes[eye].constants);
+    for(int i = 0; i < 32; ++i) fprintf(f, "%.7g ", v[i]);
+    fclose(f);
+   }
+  }
+  log(ok ? "M8.59 test pictures written" : "M8.59 test pictures WARNING: incomplete");
+  dumpFolder.clear();
+ }
  const uint64_t n = composed.fetch_add(1) + 1;
  if(n == 1 || n % 5400 == 0) {
   char msg[320]{};
   auto status = [&](int eye) { return middleResource[eye] ? "on" : middleWanted ? "not found yet" : "off"; };
   sprintf_s(msg, "M8.55 quad views composed=%llu skipped=%llu output %llux%u format %u, focus %llux%u, wide L %s R %s (format %u state 0x%X)",
     (unsigned long long)n, (unsigned long long)skipped.load(), (unsigned long long)od.Width, od.Height, unsigned(outFormat),
-    (unsigned long long)sharp[0].desc.Width, sharp[0].desc.Height, status(0), status(1), unsigned(md[0].Format), m[0].state);
+    (unsigned long long)sharp[0]->desc.Width, sharp[0]->desc.Height, status(0), status(1), unsigned(md[0].Format), unsigned(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
   log(msg);
  }
  return true;

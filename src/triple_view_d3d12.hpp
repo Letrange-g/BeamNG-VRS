@@ -14,7 +14,18 @@ using LogFn = void (*)(const char*);
 bool init(void* device, void* queue, LogFn log);
 bool ready();
 // texture: the game's eye image (ID3D12Resource*, RENDER_TARGET state), eye 0 = left.
-void captureEye(uint64_t texture, int eye);
+// key: the swapchain it belongs to (frame generation layers submit images of their own).
+void captureEye(uint64_t texture, int eye, uint64_t key);
+// M8.59: fixes which released image each eye's submitted swapchain shows. Call first thing in
+// xrEndFrame: a layer above may release the next frame's image from another thread while
+// this frame is still being composed.
+void pinEyes(const uint64_t keys[2]);
+// M8.59: keeps a copy of each wide view when a new picture of it was submitted, so one drawn
+// every other frame (or a target the game has reused since) still shows a whole picture.
+// serial: per eye, the pose serial of the kept picture (0 = unknown). Call before compose.
+void keepWide(uint64_t serial[2]);
+// Test aid: writes the next composed pair's inputs to `folder` (raw pixels and a text file).
+void dumpNext(const wchar_t* folder);
 struct EyeInput {
  beamng_triple::Constants constants{}; // out, win, middle (half extents, feather), rotation rows
  int32_t rectX = 0, rectY = 0, rectWidth = 0, rectHeight = 0; // sharp window in the game's image
