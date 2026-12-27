@@ -30,6 +30,7 @@ struct Settings {
  bool roundShape = true;    // ellipse inside the window; false: the whole rectangle.
  double sharpWidth = 0.35;  // window share of each eye's full tangent width
  double sharpHeight = 0.35; // and height
+ double fixedWidth = 0, fixedHeight = 0; // the window without eye tracking; 0 = auto (fixedShare)
  double feather = 0.30;     // edge blend, share of the window radius
  double deadZone = 0.03;    // tangent units (~1.7 deg) the gaze moves before the window follows
  uint32_t middleWidth = 0, middleHeight = 0; // left wide view (0 = from wideScale); the right one is 2 rows taller
@@ -43,17 +44,21 @@ struct Settings {
 // pixels and even. Without a headset size yet, 1280 x 880 as before.
 // The layer finds each wide view's render target by its size alone, so that size must not
 // match a target the game makes for the focus views: their own size, the internal size
-// before FSR upscaling (renderScale) and the half/quarter/eighth chains built from both.
+// before upscaling and the half/quarter/eighth chains built from both.
 // Matt's log (FocusWidth=FocusHeight=WideResolution=0.25): the focus views were 1298x1042
 // like the left wide view, so the layer took a focus target and the left eye looked zoomed.
-inline bool wideSizeClashes(uint32_t w, uint32_t h, uint32_t focusW, uint32_t focusH, double renderScale) {
- for(const double scale : {1.0, renderScale})
-  for(const double k : {1.0, 0.5, 0.25, 0.125}) {
-   const double cw = focusW * scale * k, ch = focusH * scale * k;
-   const auto within = [](double a, double b) { return std::abs(a - b) <= 4.0; };
-   // The right wide view is two rows taller than the left.
-   if(within(w, cw) && (within(h, ch) || within(h + 2.0, ch))) return true;
-  }
+// M8.61: the internal size follows the game's own upscaling slider, which this layer cannot
+// see and the player can move (focus 50 %, wide 40 %, DLSS at 80 %: both 1744x1744). All
+// those targets keep the focus view's shape, so the wide views must not have it at any scale.
+inline bool wideSizeClashes(uint32_t w, uint32_t h, uint32_t focusW, uint32_t focusH) {
+ if(!focusW || !focusH) return false;
+ const double tolerance = 4.0;
+ // The right wide view is two rows taller than the left.
+ for(const double height : {double(h), h + 2.0}) {
+  const double low = std::max((w - tolerance) / focusW, (height - tolerance) / focusH);
+  const double high = std::min({(w + tolerance) / focusW, (height + tolerance) / focusH, 1.0 + tolerance / std::max(focusW, focusH)});
+  if(low <= high) return true;
+ }
  return false;
 }
 
@@ -64,7 +69,7 @@ inline uint32_t scaledSize(uint32_t size, double share);
 // Returns true when the size had to be changed for that.
 // keepWidth/keepHeight: share of the eye the wide views still cover when [Scissor] cuts
 // the edges (wideKeep), so the cut-off part costs no wide-view pixels either.
-inline bool resolveWideSize(Settings& s, uint32_t fullWidth, uint32_t fullHeight, double renderScale = 0.5,
+inline bool resolveWideSize(Settings& s, uint32_t fullWidth, uint32_t fullHeight,
                             double keepWidth = 1.0, double keepHeight = 1.0) {
  if(!(s.middleWidth && s.middleHeight)) {
   if(!fullWidth || !fullHeight) { s.middleWidth = 1280; s.middleHeight = 880; }
@@ -79,7 +84,7 @@ inline bool resolveWideSize(Settings& s, uint32_t fullWidth, uint32_t fullHeight
  if(!fullWidth || !fullHeight) return false;
  const uint32_t focusW = scaledSize(fullWidth, s.sharpWidth), focusH = scaledSize(fullHeight, s.sharpHeight);
  bool moved = false;
- for(int i = 0; i < 64 && wideSizeClashes(s.middleWidth, s.middleHeight, focusW, focusH, renderScale); ++i) {
+ for(int i = 0; i < 64 && wideSizeClashes(s.middleWidth, s.middleHeight, focusW, focusH); ++i) {
   s.middleWidth = s.middleWidth + 8 <= 4096 ? s.middleWidth + 8 : s.middleWidth - 8;
   moved = true;
  }
@@ -188,6 +193,54 @@ struct Constants {
 static_assert(sizeof(Constants) == 32 * sizeof(float));
 
 struct Quat { double x = 0, y = 0, z = 0, w = 1; };
+
+// M8.61: headsets without eye tracking. A window that cannot follow the eyes has to be
+// larger: half of each side unless FixedWidth/FixedHeight say otherwise, and never
+// smaller than the window that follows the gaze.
+inline double fixedShare(double fixed, double focus) { return fixed > 0 ? fixed : std::max(focus, 0.50); }
+
+// The settings for this headset: `tracked` = it reports eye tracking.
+inline Settings forHeadset(Settings s, bool tracked) {
+ if(s.gaze && tracked) return s;
+ s.sharpWidth = fixedShare(s.fixedWidth, s.sharpWidth);
+ s.sharpHeight = fixedShare(s.fixedHeight, s.sharpHeight);
+ s.gaze = false;
+ return s;
+}
+
+// Some headsets report eye tracking that never delivers (off, not allowed, not calibrated).
+// Until the first gaze the window is widened after `waitMs`; the render size is fixed by
+// then, so it is softer, and the first gaze brings the small window back.
+struct SilentTracker {
+ bool seen = false;
+ uint64_t sinceMs = 0;
+ bool widen(bool gazeValid, uint64_t nowMs, uint64_t waitMs = 15000) {
+  if(gazeValid) seen = true;
+  if(seen) return false;
+  if(!sinceMs) sinceMs = nowMs ? nowMs : 1;
+  return nowMs - sinceMs >= waitMs;
+ }
+};
+
+// Straight ahead for the wearer, in each eye's tangents. With angled (canted) displays
+// the eyes' own axes point outward, so windows at (0, 0) would show different places.
+inline void straightAhead(const Quat eyes[2], double cx[2], double cy[2]) {
+ const Quat& a = eyes[0]; const Quat& b = eyes[1];
+ const double s = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0 ? -1 : 1;
+ Quat h{a.x + s * b.x, a.y + s * b.y, a.z + s * b.z, a.w + s * b.w};
+ const double n = std::sqrt(h.x * h.x + h.y * h.y + h.z * h.z + h.w * h.w);
+ cx[0] = cx[1] = cy[0] = cy[1] = 0;
+ if(!(n > 1e-6)) return;
+ h.x /= n; h.y /= n; h.z /= n; h.w /= n;
+ // The head's forward direction, then into each eye's space.
+ const double f[3]{-2 * (h.x * h.z + h.y * h.w), -2 * (h.y * h.z - h.x * h.w), -(1 - 2 * (h.x * h.x + h.y * h.y))};
+ for(int i = 0; i < 2; ++i) {
+  const double x = -eyes[i].x, y = -eyes[i].y, z = -eyes[i].z, w = eyes[i].w;
+  const double t[3]{2 * (y * f[2] - z * f[1]), 2 * (z * f[0] - x * f[2]), 2 * (x * f[1] - y * f[0])};
+  const double r[3]{f[0] + w * t[0] + y * t[2] - z * t[1], f[1] + w * t[1] + z * t[0] - x * t[2], f[2] + w * t[2] + x * t[1] - y * t[0]};
+  if(r[2] < -0.1 && std::isfinite(r[0]) && std::isfinite(r[1])) { cx[i] = r[0] / -r[2]; cy[i] = r[1] / -r[2]; }
+ }
+}
 
 // Rotation matrix (rows) taking directions in `eye` space to `middle` space,
 // both given as orientations in the same reference space.

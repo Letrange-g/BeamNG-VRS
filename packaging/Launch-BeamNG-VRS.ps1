@@ -575,11 +575,14 @@ local function wideFollow(manager, dt)
       for k = 1, 3 do
         if heads[k] then
           local e = eyeLocal(heads[k], m0)
-          local turn = math.acos(math.max(-1, math.min(1, e[1][2])))
           -- M8.60: from the middle between the eyes, which is the head itself. The left
           -- eye alone sits 3 cm to its side, so leaning could bring it closer to a wrong one.
-          local o = eyeLocal(heads[k], m1).pos
+          local other = eyeLocal(heads[k], m1)
+          local o = other.pos
           local mid = {(e.pos[1] + o[1]) / 2, (e.pos[2] + o[2]) / 2, (e.pos[3] + o[3]) / 2}
+          -- Likewise the direction between both eyes: angled displays turn each one outward.
+          local f = {e[1][1] + other[1][1], e[1][2] + other[1][2], e[1][3] + other[1][3]}
+          local turn = math.acos(math.max(-1, math.min(1, f[2] / math.max(1e-6, math.sqrt(dot(f, f))))))
           local score = math.sqrt(dot(mid, mid)) + 0.5 * turn
           if score < bestScore then best, bestScore = heads[k], score lagUsed = k - 1 end
         end
@@ -1044,6 +1047,8 @@ function Test-BeamNGIni {
             } elseif ($id -eq 'quadviews.widefov') {
                 # auto (default): the OpenXR layer sizes it from the headset at VR start.
                 $script:Middle.Fov = if ($value -ieq 'auto') { $null } else { Assert-IniNumber -Value $value -Low 30 -High 150 -Integer $false }
+            } elseif ($id -eq 'quadviews.fixedwidth' -or $id -eq 'quadviews.fixedheight') {
+                if ($value -ine 'auto') { [void](Assert-IniNumber -Value $value -Low 0.1 -High 1 -Integer $false) }
             } elseif ($id -eq 'quadviews.followgaze') {
                 if (@('0', '1', 'false', 'true') -cnotcontains $value.ToLowerInvariant()) { throw 'expected 0, 1, false or true' }
             } elseif ($id -eq 'quadviews.halfrate') {

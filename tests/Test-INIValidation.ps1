@@ -50,6 +50,8 @@ try {
         @{ Text = "[QuadViews]`nWideResolution=0.5"; Valid = $true },
         @{ Text = "[QuadViews]`nHalfRate=auto"; Valid = $true },
         @{ Text = "[QuadViews]`nHalfRate=sometimes"; Valid = $false },
+        @{ Text = "[QuadViews]`nFixedWidth=auto`nFixedHeight=0.6"; Valid = $true },
+        @{ Text = "[QuadViews]`nFixedWidth=2"; Valid = $false },
         @{ Text = "[TripleView]`nFollowGaze=false`nShape=rectangle`nSharpWidth=0.5`nSharpHeight=0.45`nFeather=0.2`nGazeDeadZone=2`nMiddleWidth=1280`nMiddleHeight=960`nMiddleFov=100"; Valid = $true },
         @{ Text = "[TripleView]`nMiddleFov=Auto"; Valid = $true },
         @{ Text = "[renderer]`nvrdrawdistance = Off"; Valid = $true },
