@@ -487,6 +487,9 @@ std::atomic<double> displayPeriodMs{0};
 // Tests without a wearer: a slow yaw added to every head pose, and pictures of the views.
 double testSwayDegrees(){static const double v=[]{char t[32]{};const DWORD n=GetEnvironmentVariableA("VRSTEST_SWAY",t,sizeof(t));
   const double a=n&&n<sizeof(t)?strtod(t,nullptr):0;return std::isfinite(a)?std::clamp(a,0.0,45.0):0.0;}();return v;}
+// VRSTEST_LEAN: metres the head also moves sideways, once every 1.5 s.
+double testLeanMetres(){static const double v=[]{char t[32]{};const DWORD n=GetEnvironmentVariableA("VRSTEST_LEAN",t,sizeof(t));
+  const double a=n&&n<sizeof(t)?strtod(t,nullptr):0;return std::isfinite(a)?std::clamp(a,0.0,0.5):0.0;}();return v;}
 void testSway(XrPosef& p,XrTime time){
  const double amplitude=testSwayDegrees();if(amplitude<=0)return;
  const double half=amplitude*std::sin(double(time%int64_t(4000000000))*1e-9*3.14159265358979323846/2)*3.14159265358979323846/360;
@@ -495,6 +498,7 @@ void testSway(XrPosef& p,XrTime time){
  p.orientation={c*q.x+s*q.z,c*q.y+s*q.w,c*q.z-s*q.x,c*q.w-s*q.y};
  const float cs=c*c-s*s,sn=2*s*c;
  p.position={cs*p.position.x+sn*p.position.z,p.position.y,-sn*p.position.x+cs*p.position.z};
+ p.position.x+=float(testLeanMetres()*std::sin(double(time%int64_t(1500000000))/1.5e9*2*3.14159265358979323846));
 }
 std::array<char,240> drawPattern{}; // Frame thread.
 void testDump(){

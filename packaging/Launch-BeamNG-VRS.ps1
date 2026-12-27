@@ -41,6 +41,19 @@ function ConvertTo-OpenXRLayerList {
 # Implicit layers load into every OpenXR game before explicit ones, so this
 # project's layer cannot shield BeamNG from them. Their manifests must name a
 # disable_environment variable, which turns a layer off for one process only.
+$script:FrameGenerationLayers = @('XR_APILAYER_OFXRBridge')
+function Test-Library64 {
+    param([string]$Path)
+    try {
+        $stream = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
+        try {
+            $reader = New-Object IO.BinaryReader($stream)
+            if ($reader.ReadUInt16() -ne 0x5A4D) { return $false }
+            $stream.Position = 0x3C; $stream.Position = $reader.ReadInt32()
+            return ($reader.ReadUInt32() -eq 0x4550 -and $reader.ReadUInt16() -eq 0x8664)
+        } finally { $stream.Dispose() }
+    } catch { return $false }
+}
 function Get-OpenXRImplicitLayers {
     param([string[]]$RegistryKeys)
     foreach ($key in $RegistryKeys) {
@@ -48,12 +61,17 @@ function Get-OpenXRImplicitLayers {
         $item = Get-Item -LiteralPath $key
         foreach ($manifest in $item.GetValueNames()) {
             $layer = [pscustomobject]@{ Name = $null; Manifest = $manifest; Enabled = ($item.GetValue($manifest) -eq 0)
-                                        DisableEnvironment = $null; EnableEnvironment = $null }
+                                        DisableEnvironment = $null; EnableEnvironment = $null; Library = $null; ApiVersion = '1.0'; ImplementationVersion = '1' }
             try {
                 $json = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
                 $layer.Name = [string]$json.api_layer.name
                 $layer.DisableEnvironment = [string]$json.api_layer.disable_environment
                 $layer.EnableEnvironment = [string]$json.api_layer.enable_environment
+                $library = [string]$json.api_layer.library_path
+                if ($library -and -not [IO.Path]::IsPathRooted($library)) { $library = Join-Path (Split-Path -Parent $manifest) $library }
+                $layer.Library = $library
+                if ($json.api_layer.api_version) { $layer.ApiVersion = [string]$json.api_layer.api_version }
+                if ($json.api_layer.implementation_version) { $layer.ImplementationVersion = [string]$json.api_layer.implementation_version }
             } catch {}
             $layer
         }
@@ -372,12 +390,33 @@ local function toWorld(h, l)
           h.r[2] * l[1] + h.f[2] * l[2] + h.u[2] * l[3],
           h.r[3] * l[1] + h.f[3] * l[2] + h.u[3] * l[3]}
 end
+local syncSocket, syncKey, syncOriginal, syncWrapper
 local function headNow()
   local ok, h = pcall(function()
     return {p = v3(core_camera.getPosition()), r = v3(core_camera.getRight()),
             f = v3(core_camera.getForward()), u = v3(core_camera.getUp())}
   end)
-  if ok then return h end
+  if not ok then return end
+  -- M8.60: the camera's position is not the head's. gameengine.lua adds the headset's
+  -- position p to it along the world's axes, while the engine places the eyes at p turned
+  -- by the car's own direction B. The two part by up to the head's distance from its
+  -- centre, so leaning moved the wide views the wrong way. B is the camera's axes times
+  -- the headset's rotation; the head is then at camera - p + B*p (recorded in game: the
+  -- eyes sit within 0.1 mm of it).
+  pcall(function()
+    -- The game's own function: the wrapped one would report a second pose to the layer.
+    local px, py, pz, x, y, z, w = (syncOriginal or OpenXR.getCameraPosRotPredictedXYZXYZW)()
+    local n = math.sqrt(x * x + y * y + z * z + w * w)
+    if not (n > 0.5 and n < 2) then return end
+    x, y, z, w = x / n, y / n, z / n, w / n
+    local t = {(1 - 2 * (y * y + z * z)) * px + 2 * (x * y - z * w) * py + 2 * (x * z + y * w) * pz,
+               2 * (x * y + z * w) * px + (1 - 2 * (x * x + z * z)) * py + 2 * (y * z - x * w) * pz,
+               2 * (x * z - y * w) * px + 2 * (y * z + x * w) * py + (1 - 2 * (x * x + y * y)) * pz}
+    local b = toWorld(h, t)
+    local q = {h.p[1] - px + b[1], h.p[2] - py + b[2], h.p[3] - pz + b[3]}
+    if q[1] == q[1] and q[2] == q[2] and q[3] == q[3] then h.p = q end
+  end)
+  return h
 end
 -- An eye matrix in head coordinates: position and the three axes.
 local function eyeLocal(h, m)
@@ -452,7 +491,6 @@ end
 -- key are in the wide-view file). It learns the exact head pose the camera script was given,
 -- so the eyes can be drawn from the same one, and answers whether the wide views run at half
 -- rate. Without it everything works as before (poses matched by display time, full rate).
-local syncSocket, syncKey, syncOriginal, syncWrapper
 local syncTried, syncHalf, syncTurn = false, false, 0
 local function syncConnect()
   if syncTried then return end
@@ -538,7 +576,11 @@ local function wideFollow(manager, dt)
         if heads[k] then
           local e = eyeLocal(heads[k], m0)
           local turn = math.acos(math.max(-1, math.min(1, e[1][2])))
-          local score = math.sqrt(dot(e.pos, e.pos)) + 0.5 * turn
+          -- M8.60: from the middle between the eyes, which is the head itself. The left
+          -- eye alone sits 3 cm to its side, so leaning could bring it closer to a wrong one.
+          local o = eyeLocal(heads[k], m1).pos
+          local mid = {(e.pos[1] + o[1]) / 2, (e.pos[2] + o[2]) / 2, (e.pos[3] + o[3]) / 2}
+          local score = math.sqrt(dot(mid, mid)) + 0.5 * turn
           if score < bestScore then best, bestScore = heads[k], score lagUsed = k - 1 end
         end
       end
@@ -1116,6 +1158,30 @@ try {
                 $start.EnvironmentVariables[$layer.DisableEnvironment] = '1'
                 $state = 'disabled for BeamNG by BeamNG-VRS.ini'
             } else { Write-Warning "OpenXR layer $($layer.Name) has no disable_environment and cannot be disabled for BeamNG only." }
+        }
+        # M8.60 quad views: a frame generator must see the finished eye images. Loaded the
+        # usual way it sits above this layer, generates frames of the sharp window only and
+        # delays it, and the wide views then belong to another head position. So for BeamNG
+        # it is taken out of the implicit layers and listed as an explicit one after ours.
+        # Only a 64-bit library can load here; the 32-bit twin has the same name.
+        if ($state -eq 'active' -and $script:VRMode -ne 'vrs' -and $script:Renderer -eq 'd3d12' -and
+            $layer.Name -and $script:FrameGenerationLayers -contains $layer.Name -and $layer.DisableEnvironment -and
+            (Test-Library64 -Path $layer.Library)) {
+            $start.EnvironmentVariables[$layer.DisableEnvironment] = '1'
+            # The loader takes folders only, and the layer's own holds other manifests too:
+            # it gets a manifest of its own, pointing at the installed library.
+            $orderDirectory = Join-Path $env:TEMP 'BeamNG-VRS-layer-order'
+            [void](New-Item -ItemType Directory -Force -Path $orderDirectory)
+            $manifestText = [ordered]@{ file_format_version = '1.0.0'; api_layer = [ordered]@{ name = $layer.Name; library_path = $layer.Library
+                api_version = $layer.ApiVersion; implementation_version = $layer.ImplementationVersion; description = 'Listed after BeamNG-VRS for BeamNG only' } } | ConvertTo-Json
+            [IO.File]::WriteAllText((Join-Path $orderDirectory ($layer.Name + '.json')), $manifestText)
+            $start.EnvironmentVariables['XR_API_LAYER_PATH'] += ';' + $orderDirectory
+            $start.EnvironmentVariables['XR_ENABLE_API_LAYERS'] += ';' + $layer.Name
+            # The loader skips an explicit layer whose name an implicit one already has.
+            foreach ($twin in $implicitLayers) {
+                if ($twin.Name -eq $layer.Name -and $twin.Enabled -and $twin.DisableEnvironment) { $start.EnvironmentVariables[$twin.DisableEnvironment] = '1' }
+            }
+            $state = 'active, moved after BeamNG-VRS (quad views)'
         }
         $layerReport += "OpenXR implicit layer: $label [$state]"
     }

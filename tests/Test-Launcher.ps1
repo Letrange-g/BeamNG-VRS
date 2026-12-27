@@ -130,6 +130,26 @@ try {
         }
         if ($env:DISABLE_XR_APILAYER_TEST_overlay) { throw 'Launcher changed the parent environment.' }
         Remove-Item -LiteralPath $result
+        # M8.60: with quad views the 64-bit frame generator is listed after this project's
+        # layer; its 32-bit twin stays where it is, and Mode=vrs changes nothing.
+        $twin = Join-Path $temp 'ofxr_x86.dll'
+        $bytes = New-Object byte[] 256; $bytes[0] = 0x4D; $bytes[1] = 0x5A; $bytes[0x3C] = 0x80; $bytes[0x80] = 0x50; $bytes[0x81] = 0x45; $bytes[0x84] = 0x4C; $bytes[0x85] = 0x01
+        [IO.File]::WriteAllBytes($twin, $bytes)
+        $bytes[0x84] = 0x64; $bytes[0x85] = 0x86
+        [IO.File]::WriteAllBytes((Join-Path $temp 'ofxr_x64.dll'), $bytes)
+        foreach ($arch in @('x64', 'x86')) {
+            $manifest = Join-Path $temp "ofxr_$arch.json"
+            Set-Content -LiteralPath $manifest -Encoding UTF8 -Value ('{"file_format_version":"1.0.0","api_layer":{"name":"XR_APILAYER_OFXRBridge","library_path":"./ofxr_' + $arch +
+                '.dll","api_version":"1.0","implementation_version":"1","description":"test","disable_environment":"DISABLE_OFXR_TEST_' + $arch + '"}}')
+            [void](New-ItemProperty -Path $registry -Name $manifest -PropertyType DWord -Value 0)
+        }
+        foreach ($case in @(@('quad', 1), @('vrs', 0))) {
+            Set-Content -LiteralPath $ini -Value ("[VR]`nMode=" + $case[0] + "`n[Renderer]`nAPI=d3d12`n[OpenXR]`nDisableLayers=") -Encoding UTF8
+            $messages = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $launcher -UserFolder $userFolder -CheckOnly -OpenXRLayerRegistry $registry
+            if ($LASTEXITCODE -ne 0 -or @($messages -match 'XR_APILAYER_OFXRBridge \[active, moved after').Count -ne $case[1] -or
+                @($messages -match 'XR_APILAYER_OFXRBridge \[active\]').Count -ne (2 - $case[1])) { throw "Unexpected frame generation layer order for Mode=$($case[0]): $messages" }
+        }
+        foreach ($arch in @('x64', 'x86')) { Remove-ItemProperty -Path $registry -Name (Join-Path $temp "ofxr_$arch.json") }
         # Omitted DisableLayers defaults to *; an explicit empty value keeps every layer.
         foreach ($case in @(@("[Logging]`nLevel=info", '1'), @("[OpenXR]`nDisableLayers=", ''))) {
             Set-Content -LiteralPath $ini -Value $case[0] -Encoding UTF8
