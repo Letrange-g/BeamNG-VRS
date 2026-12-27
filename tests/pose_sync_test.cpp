@@ -43,6 +43,5 @@ int main() {
  h = {}; h.mode = HalfRate::automatic;
  assert(!h.update(9, 13.3, 1000)); assert(!h.update(13, 13.3, 2000)); // minimum stay
  assert(h.update(12, 13.3, 5000)); assert(h.update(9, 13.3, 9000)); assert(!h.update(7, 13.3, 13000));
- assert(wideMask(false, 1) == 3 && wideMask(true, 0) == 1 && wideMask(true, 1) == 2);
  return 0;
 }

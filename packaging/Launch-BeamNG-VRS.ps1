@@ -448,37 +448,34 @@ local function columnAngle(a, b)
   end
   return worst
 end
--- M8.59: a direct line to the OpenXR layer. It learns the exact head pose the camera script
--- was given (so the eyes can be drawn from the same one) and says which wide views to draw
--- this frame. The DLL is already in the process: it is looked up, never loaded from here.
--- Without it everything works as before (all wide views, poses matched by display time).
-local syncCall, syncIn, syncOut, syncOriginal, syncWrapper
-local syncTried = false
+-- M8.59: a line to the OpenXR layer in the same process, over a loopback socket (its port and
+-- key are in the wide-view file). It learns the exact head pose the camera script was given,
+-- so the eyes can be drawn from the same one, and answers whether the wide views run at half
+-- rate. Without it everything works as before (poses matched by display time, full rate).
+local syncSocket, syncKey, syncOriginal, syncWrapper
+local syncTried, syncHalf, syncTurn = false, false, 0
 local function syncConnect()
   if syncTried then return end
   syncTried = true
   local ok, err = pcall(function()
-    local ffi = require('ffi')
-    pcall(ffi.cdef, 'void* GetModuleHandleA(const char*); void* GetProcAddress(void*, const char*);')
-    local module = ffi.C.GetModuleHandleA('BeamNG_EyeProbe.dll')
-    if module == nil then error('layer not loaded') end
-    local address = ffi.C.GetProcAddress(module, 'beamng_vrs_sync')
-    if address == nil then error('older layer') end
-    syncIn, syncOut = ffi.new('double[8]'), ffi.new('double[4]')
-    syncCall = ffi.cast('int (*)(const double*, int, double*, int)', address)
+    local text = readFile(wideFovFile) or ''
+    local port, key = tonumber(text:match('port=(%d+)')), text:match('key=(%d+)')
+    if not port or port == 0 or not key then error('no port from the layer') end
+    local link = assert(socket.udp())
+    assert(link:setpeername('127.0.0.1', port))
+    link:settimeout(0)
     local original = OpenXR.getCameraPosRotPredictedXYZXYZW
     if type(original) ~= 'function' then error('no predicted pose function') end
     local function wrapper()
       local px, py, pz, qx, qy, qz, qw = original()
-      if type(qw) == 'number' then
-        syncIn[0], syncIn[1], syncIn[2], syncIn[3], syncIn[4] = 1, qx, qy, qz, qw
-        syncCall(syncIn, 5, nil, 0)
+      if type(qw) == 'number' and syncSocket then
+        syncSocket:send(string.format('%s P %.9g %.9g %.9g %.9g', syncKey, qx, qy, qz, qw))
       end
       return px, py, pz, qx, qy, qz, qw
     end
     OpenXR.getCameraPosRotPredictedXYZXYZW = wrapper
     if OpenXR.getCameraPosRotPredictedXYZXYZW ~= wrapper then error('pose function cannot be wrapped') end
-    syncOriginal, syncWrapper = original, wrapper
+    syncSocket, syncKey, syncOriginal, syncWrapper = link, key, original, wrapper
   end)
   wideSay(ok and 'pose sync connected' or ('pose sync not available: ' .. tostring(err)))
 end
@@ -486,18 +483,23 @@ local function syncDisconnect()
   if syncOriginal and OpenXR and OpenXR.getCameraPosRotPredictedXYZXYZW == syncWrapper then
     OpenXR.getCameraPosRotPredictedXYZXYZW = syncOriginal
   end
-  syncCall, syncOriginal, syncWrapper, syncTried = nil, nil, nil, false
+  if syncSocket then syncSocket:close() end
+  syncSocket, syncOriginal, syncWrapper, syncTried, syncHalf = nil, nil, nil, false, false
 end
--- Draws the wide views the layer asks for this frame (both unless HalfRate is active).
+-- Draws both wide views, or one of them in turn while half rate is on.
 local syncShown = {}
 local function syncViews(gap)
-  local mask = 3
-  if syncCall then
-    syncIn[0], syncIn[1] = 2, gap or -1
-    if syncCall(syncIn, 2, syncOut, 4) == 1 then mask = tonumber(syncOut[0]) end
+  if syncSocket then
+    syncSocket:send(string.format('%s F %.5g', syncKey, gap or -1))
+    for _ = 1, 8 do
+      local answer = syncSocket:receive()
+      if not answer then break end
+      syncHalf = answer == '1'
+    end
   end
+  syncTurn = 1 - syncTurn
   for i = 1, wideCount do
-    local show = mask == 3 or mask == i
+    local show = not syncHalf or i == syncTurn + 1
     local view = wide[i]
     if view and syncShown[i] ~= show and pcall(function() view.active = show end) then syncShown[i] = show end
   end

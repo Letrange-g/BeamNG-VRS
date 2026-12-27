@@ -125,7 +125,4 @@ struct HalfRateControl {
   return active;
  }
 };
-// Which wide views to draw in script frame n: bit 0 left, bit 1 right.
-inline uint32_t wideMask(bool halfRate, uint64_t n) { return halfRate ? (n & 1 ? 2u : 1u) : 3u; }
-
 } // namespace beamng_sync

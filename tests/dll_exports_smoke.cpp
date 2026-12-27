@@ -20,9 +20,6 @@ int wmain(int argc, wchar_t** argv) {
  assert(GetProcAddress(vulkan, "vkGetInstanceProcAddr"));
  assert(GetProcAddress(vulkan, "vkGetDeviceProcAddr"));
  assert(GetProcAddress(xr, "xrNegotiateLoaderApiLayerInterface"));
- {const auto sync = reinterpret_cast<int (*)(const double*, int, double*, int)>(reinterpret_cast<void*>(GetProcAddress(xr, "beamng_vrs_sync")));
-  assert(sync);const double in[2]{2, 0};double out[1]{-1};
-  assert(sync(nullptr, 0, nullptr, 0) == 0 && sync(in, 2, out, 1) == 0 && out[0] == -1);} // no VR session: inactive
  assert(FreeLibrary(xr));
  assert(FreeLibrary(vulkan));
  std::cout << "Old relative path reproduced error 87; manifest-resolved DLLs loaded and exported all loader entry points\n";
