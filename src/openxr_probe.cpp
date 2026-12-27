@@ -573,7 +573,6 @@ bool tripleCompose(const Dispatch& d,XrSession session,const XrCompositionLayerP
     for(uint64_t back=0;back<8&&back<servedSerial;++back){const auto& p=servedPoses[(servedSerial-back)%servedPoses.size()].orientation[eye];const auto& q=v.pose.orientation;
      if(p.x==q.x&&p.y==q.y&&p.z==q.z&&p.w==q.w){if(servedSerial-back>=wideSerial[eye])age=std::min<uint64_t>(servedSerial-back-wideSerial[eye],3);break;}}
     ++syncStats.age[age];}
-   in[eye].key=uint64_t(v.subImage.swapchain);
    const auto o=tangents(full[eye]),w=tangents(v.fov);
    c.out[0]=float(o.left);c.out[1]=float(o.right);c.out[2]=float(o.up);c.out[3]=float(o.down);
    c.win[0]=float(w.left);c.win[1]=float(w.right);c.win[2]=float(w.up);c.win[3]=float(w.down);
@@ -881,6 +880,12 @@ extern "C" XRAPI_ATTR XrResult XRAPI_CALL probeEndFrame(XrSession session,const 
  Dispatch d{};
  {std::lock_guard<std::mutex> g(stateMutex);auto s=sessions.find(session);if(s!=sessions.end()){auto i=instances.find(s->second.instance);if(i!=instances.end())d=i->second;}}
  if(!d.endFrame)return XR_ERROR_FUNCTION_UNSUPPORTED;
+ if(info&&info->layers&&tripleActive)for(uint32_t li=0;li<info->layerCount;++li){
+  const auto* l=reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[li]);
+  if(!l||l->type!=XR_TYPE_COMPOSITION_LAYER_PROJECTION||l->viewCount!=2||!l->views)continue;
+  const uint64_t keys[2]{uint64_t(l->views[0].subImage.swapchain),uint64_t(l->views[1].subImage.swapchain)};
+  beamng_triple_d3d12::pinEyes(keys);break;
+ }
  if(info&&poseTraceOn())for(uint32_t li=0;li<info->layerCount;++li){
   const auto* l=reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[li]);
   if(l&&l->type==XR_TYPE_COMPOSITION_LAYER_PROJECTION&&l->viewCount>=1&&l->views)

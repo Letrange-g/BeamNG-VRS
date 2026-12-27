@@ -92,7 +92,9 @@ ID3D12DescriptorHeap* srvHeap = nullptr; UINT srvIncrement = 0;
 ID3D12DescriptorHeap* rtvHeap = nullptr; UINT rtvIncrement = 0;
 std::unordered_map<uint64_t, UINT> rtvSlots;
 constexpr UINT rtvCount = 16;
-struct EyeCopies { std::unordered_map<uint64_t,Sharp> byKey; uint64_t newest = 0; };
+// The last three released images per swapchain, so the one being composed stays untouched.
+struct Released { Sharp image[3]; int current = -1; };
+struct EyeCopies { std::unordered_map<uint64_t,Released> byKey; uint64_t newest = 0, pinnedKey = 0; int pinned = -1; };
 EyeCopies eyeCopies[2]{};
 struct Kept { Sharp image; uint64_t serial = 0, frame = 0; };
 Kept kept[2]{};
@@ -303,10 +305,12 @@ void captureEye(uint64_t texture, int eye, uint64_t key) {
    ID3D12Fence_SetEventOnCompletion(fence, fenceValue, fenceEvent);
    if(WaitForSingleObject(fenceEvent, 100) != WAIT_OBJECT_0) return;
   }
-  for(auto& [k, old] : copies.byKey) if(old.copy) ID3D12Resource_Release(old.copy);
-  copies.byKey.clear();
+  for(auto& [k, old] : copies.byKey) for(auto& i : old.image) if(i.copy) ID3D12Resource_Release(i.copy);
+  copies.byKey.clear();copies.pinned = -1;
  }
- Sharp& sh = copies.byKey[key];
+ auto& released = copies.byKey[key];
+ const int next = (released.current + 1) % 3;
+ Sharp& sh = released.image[next];
  if(!ensureSharp(sh, rd)) return;
  Slot* s = takeSlot();
  if(!s) { skipped.fetch_add(1);return; }
@@ -321,7 +325,22 @@ void captureEye(uint64_t texture, int eye, uint64_t key) {
  sh.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
  submit(*s);
  sh.valid = true;
+ released.current = next;
  copies.newest = key;
+}
+
+void pinEyes(const uint64_t keys[2]) {
+ std::lock_guard<std::mutex> g(mutex);
+ for(int eye = 0; eye < 2; ++eye) {
+  auto& copies = eyeCopies[eye];
+  copies.pinned = -1;
+  for(const uint64_t key : {keys[eye], copies.newest}) {
+   const auto it = copies.byKey.find(key);
+   if(it == copies.byKey.end() || it->second.current < 0) continue;
+   copies.pinnedKey = key;copies.pinned = it->second.current;
+   break;
+  }
+ }
 }
 
 void keepWide(uint64_t serial[2]) {
@@ -408,10 +427,9 @@ bool compose(const EyeInput eyes[2], const uint64_t outputs[2], bool middleWante
  Sharp* sharp[2]{};
  for(int eye = 0; eye < 2; ++eye) {
   auto& copies = eyeCopies[eye];
-  auto it = copies.byKey.find(eyes[eye].key);
-  if(it == copies.byKey.end() || !it->second.valid) it = copies.byKey.find(copies.newest);
-  if(it == copies.byKey.end() || !it->second.valid) return false;
-  sharp[eye] = &it->second;
+  const auto it = copies.byKey.find(copies.pinnedKey);
+  if(copies.pinned < 0 || it == copies.byKey.end() || !it->second.image[copies.pinned].valid) return false;
+  sharp[eye] = &it->second.image[copies.pinned];
  }
  auto* out0 = reinterpret_cast<ID3D12Resource*>(uintptr_t(outputs[0]));
  D3D12_RESOURCE_DESC od{};ID3D12Resource_GetDesc(out0, &od);
