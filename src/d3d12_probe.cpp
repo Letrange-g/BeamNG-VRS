@@ -395,7 +395,7 @@ void collectStamps(){
 }
 
 // M8.59: the D3D12 runtime gives every command list its own copy of the vtable, taken when the
-// list is created. Lists the game made before the hooks were installed (measured: 18 of 49)
+// list is created. Lists the game made before the hooks were installed (measured: 22 of 54)
 // therefore stayed unhooked for good, and the game spreads its passes over all of them:
 // their eye passes got no shading rate, and their wide views were never seen. A submitted
 // list is closed, so it is caught up here, before the game records into it again.
